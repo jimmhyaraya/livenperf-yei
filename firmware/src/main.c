@@ -83,8 +83,8 @@ static void smk_grid(void)
 }
 
 /* the SMK-37 Pro's 4 faders by FADER BANK (ui_input.c smk_fbank). Yei Edition (FELUCCA_JUNO on the SMK: YEI) plays
- * the selected track alone: ENV, its A D S R (jr106.c jr_fader), or FX, the FX page's VOLUME REV-LEVEL DLY-LEVEL DRIVE
- * (jr_ffx), each taking over once it reaches the value. Felucca: tracks 1..4 as the MIXER page, A LEVEL, B PAN (the
+ * the selected track alone: ENV, its A D S R (jr106.c jr_fader), or FX, VOLUME REV-LEVEL DLY-LEVEL CHORUS (0.6;
+ * J-BEAT: DRIVE; jr_ffx), each taking over once it reaches the value. Felucca: tracks 1..4 as the MIXER page, A LEVEL, B PAN (the
  * middle centre), C REV send, D DLY send. A fader takes over only once it moves (also after a bank change), so nothing
  * jumps. */
 static void smk_faders(void)
@@ -215,7 +215,7 @@ static void felucca_init(void)
         t->engine = t->eng_req;
         eng_mem_claim(t);                     /* (zeros already: no note can come before) */
         track_defaults_steps(t);              /* (a sound load never touches them) */
-        if (TRK_DEF[i][2])
+        if (!FELUCCA_JUNO && TRK_DEF[i][2])            /* (Yei 0.4: no patterns, no sequencer) */
             load_pat16(t, PATTERNS[TRK_DEF[i][2] - 1u].note, PATTERNS[TRK_DEF[i][2] - 1u].flags);
         pat_sig[i] = steps_sig(t);            /* a default pattern, not the user's */
 #if FELUCCA_JUNO
@@ -250,6 +250,9 @@ static void boot_leds(void)
                        ;
     crash_seen = fm1_crash.count;
     boot_clean = !crashed && !bootguard.failed && !(fm1_boot.p3_rst & 4u);
+#if YEI && FELUCCA_FLASH && BOARD_SMK37
+    last_skip = crashed || (fm1_boot.p3_rst & 4u);  /* (0.6.1: a boot cut short by the power switch is no crash) */
+#endif
     fm1_led_dim_level(settings_leds == LEDS_DIM_LO);
     if (boot_clean && !(ui_prefs & PREF_ANIM_OFF))
         fm1_led_anim_start(settings_leds == LEDS_DIM || settings_leds == LEDS_DIM_LO);
@@ -324,6 +327,8 @@ static void fm1_main(void)
 #if FELUCCA_FLASH
     jr_old_cleared = st_owner_cleared;        /* (YEI-G-10: jr_boot says OLD DATA CLEARED, once) */
 #endif
+    jr_last_on = (uint16_t)last_boot();       /* (0.6.1) the preset that was playing: yei_last.c */
+    master_boot();                            /* (0.6.2) .. and VOLUME: at once, no glide from the default */
     jr_boot();                                /* Jr-106: track 1 JUNO, the others muted, the Jr-106 screen (jr106.c) */
 #endif
     for (ms = 0; ms < 400u; ms += 10u) {      /* the splash; the pot followed (MIDI IN plays under it) */
@@ -355,8 +360,14 @@ static void fm1_main(void)
 #endif
         {
             int32_t b = fm1_adc_read(FM1_ADC_BATT);     /* battery: slow IIR */
-            if (b > 0)
-                song.batt_raw = song.batt_raw ? song.batt_raw + (b - song.batt_raw) / 32 : b;
+            static int32_t acc;                         /* x32 (0.6.2: (b - raw) / 32 in whole steps was 0 up to 31 off:
+                                                         * the first reading stayed for hours, then lagged by 31) */
+            if (b > 0) {
+                acc = song.batt_raw ? acc + b - acc / 32 : b * 32;
+                b = acc / 32 - song.batt_raw;
+                if (b > 1 || b < -1)                    /* (one off: the number would flicker) */
+                    song.batt_raw = acc / 32;
+            }
         }
         master_poll();
         {   /* OCT- + OCT+ held 5 s: enter UBOOT with RAM intact (debug / update); a countdown
@@ -378,6 +389,7 @@ static void fm1_main(void)
                     ui.force = 1;
                 }
             } else if (fm1_ms - t0 > 5000u) {
+                flash_settle();                         /* (0.6: saves that wait for silence, now) */
                 fm1_audio_stop();
                 scr_wake_now();
                 lcd_fill(0, 0, 240, 240, T_BG);
@@ -390,11 +402,13 @@ static void fm1_main(void)
         }
 #if FELUCCA_OTA
         ed_service();                                   /* web editor SysEx */
-        ota_service();                                  /* M-UPGRADE handshake */
+        if (!ed_held)                                   /* (its write waits for silence: the frame is its own) */
+            ota_service();                              /* M-UPGRADE handshake */
         if (usb.ota_req) {                              /* M-UPGRADE upgrade command */
             usb.ota_req = 0;
             panic_req = (1u << NTRK) - 1u;               /* every track (bit per track) */
             scr_wake_now();                             /* (its progress on the screen) */
+            flash_settle();
             if (flash_ok)
                 ota_session();                          /* returns only if nothing was committed */
             lcd_fill(0, 0, 240, 240, T_BG);
@@ -402,6 +416,7 @@ static void fm1_main(void)
         }
 #endif
         if (usb.uboot_req) {                            /* SysEx F0 22 24 35 7D F7 from the host */
+            flash_settle();
             fm1_audio_stop();
             scr_wake_now();
             lcd_fill(0, 0, 240, 240, T_BG);
@@ -420,16 +435,12 @@ static void fm1_main(void)
         felucca_dbg.home = ui.home;
         felucca_dbg.stage = 1;
         ui_input();
-        settings_poll();                              /* queued settings save: only while stopped */
+        settings_poll();                              /* queued saves: once it is quiet (quiet.c) */
         autosave_poll();                              /* (1.2) the music, stopped and idle: project.c */
-        {                                             /* Yei Edition (YEI-G-05): a store sector erased ahead of
-                                                       * the saves, after 1 s with nothing sounding, stopped */
-            static uint32_t ys_busy_ms;
-            if (!autosave_quiet())
-                ys_busy_ms = fm1_ms;
-            else if (fm1_ms - ys_busy_ms >= 1000u)
-                yei_store_idle();
-        }
+#if BOARD_SMK37 && FELUCCA_JUNO
+        last_poll();                                  /* (Yei 0.6.1) the preset playing: yei_last.c */
+#endif
+        yei_idle_poll();                              /* (YEI-G-05) a store sector erased ahead: project.c */
         felucca_dbg.stage = 2;
 #if BOARD_SMK37
         smk_grid();

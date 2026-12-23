@@ -23,8 +23,12 @@
  * screen renderer, tests/yei_render.c: JR_HOST) */
 #if (BOARD_SMK37 || defined(JR_HOST)) && FELUCCA_JUNO
 #define YEI 1
+#ifndef YEI_HOLD_SOLO
+#define YEI_HOLD_SOLO 0               /* (0.5, JJ) HOLD only with the ARP; 1: HOLD holds the notes without it (0.2-0.4) */
+#endif
 #else
 #define YEI 0
+#define YEI_HOLD_SOLO 0
 #endif
 #ifndef FELUCCA_SLICE
 #define FELUCCA_SLICE (!FELUCCA_JUNO)         /* the SLICE engine (eng_slice.c), engine 13; FELUCCA_SLICE=0 builds without it */
@@ -48,11 +52,13 @@
 #if FELUCCA_JUNO && FELUCCA_SLICE
 #error "JUNO takes SLICE's number 13: build with FELUCCA_SLICE=0"
 #endif
-#define NENGINES (13 + FELUCCA_SLICE + 4 * FELUCCA_JUNO)   /* SLICE (13) comes last: the other engines keep their numbers;
+#define NENGINES (13 + FELUCCA_SLICE + 8 * FELUCCA_JUNO)   /* SLICE (13) comes last: the other engines keep their numbers;
                                                           * Yei Edition (FELUCCA_JUNO): JUNO 13, LADDER 14, POLYMOD 15,
-                                                          * DUAL 16 */
+                                                          * DUAL 16, TONE 17 (0.4); 0.5's TAPE 18
+                                                          * left in 0.6 (Jim): 18 stays empty (its saved
+                                                          * sounds must not load as another engine's), OBX 19, JU8 20 */
 #define ENGI_DIGITAL 1u          /* reserved without FELUCCA_FM4: never selectable (eng_ok), its sounds load as FM6 */
-#define NENG_SHOWN (FELUCCA_JUNO ? 5 : NENGINES - !FELUCCA_FM4)   /* (Yei Edition: JUNO LADDER POLYMOD WHEEL DUAL) */   /* the engines one can pick: PRESETS, the EDIT layer, the editor,
+#define NENG_SHOWN (FELUCCA_JUNO ? 11 : NENGINES - !FELUCCA_FM4)   /* (Yei Edition: JUNO LADDER POLYMOD WHEEL DUAL) */   /* the engines one can pick: PRESETS, the EDIT layer, the editor,
                                                 * in the display order of engines.c ENGINE_ORDER */
 #define UP_SLOTS 32u             /* user presets (upreset.c) */
 
@@ -139,6 +145,12 @@ static void params_by_count(int16_t *out, const int16_t *in, uint32_t np, const 
 #define ENGI_LADDER 14u          /* Yei Edition (FELUCCA_JUNO): J-MINI, LIVEnPERF's LADDER (eng_ladder.c) */
 #define ENGI_POLYMOD 15u         /* Yei Edition (FELUCCA_JUNO): J-PRO, LIVEnPERF's POLYMOD (eng_polymod.c) */
 #define ENGI_DUAL 16u            /* Yei Edition (FELUCCA_JUNO): J-C80, DUAL (eng_dual.c) */
+#define ENGI_TONE 17u            /* Yei Edition 0.4 (FELUCCA_JUNO): J-B3, TONE (eng_tone.c: WHEEL's organ) */
+#define ENGI_OBX 19u             /* Yei Edition (FELUCCA_JUNO): J-OBX, OBX (eng_obx.c) */
+#define ENGI_PHASE 2u            /* (Yei Edition 0.4: J-CZ1) */
+#if FELUCCA_JUNO
+#define ENGI_JU8 20u             /* Yei Edition (FELUCCA_JUNO): J-8, JU8 (eng_ju8.c: Mini-Ju08's voice) */
+#endif
 /* PHYS MODEL DRUM (MODEL 4, before 1.0) -> the DRUM engine, its E values in place: {MODEL, TUNE, TONE, DECY,
  * SNAP, ACC, KICK 0..127, PERC 0..127} -> {KIT, TUNE, TONE, DECY, SNAP, ACC, KICK 0..1, DRV 0}. 1 = it was one
  * (its engine is ENGI_DRUM now); projects (project.c) and user presets (upreset.c) */
@@ -347,9 +359,9 @@ typedef struct track {
 #endif
     int16_t armp, aholdp;        /* P_AMODE / P_AHOLD as last seen by the ISR */
     /* engine switch (voice.c engine_block): the old engine's voices fade out, then it switches */
-    uint8_t xf_on, xf;           /* fading; blocks of the fade still to render */
-    int16_t pe_old[8];           /* P_E0..P_E7 of the sounding engine: the fade renders with these */
-    uint8_t xp_n, xp_note[4], xp_vel[4];   /* note-ons during the fade, played on the new engine */
+    uint8_t xf_on, xf;           /* 1 fading, 2 faded, waiting for the load's end; blocks of the fade still to render */
+#define XP_N 8u
+    uint8_t xp_n, xp_note[XP_N], xp_vel[XP_N], xp_len[XP_N];   /* note-ons during the fade, played on the new sound (voice.c) */
     /* modulation matrix (mod.c): MIDI performance controllers of the track's channel, 0..127 */
     uint8_t mw, at;              /* CC1 mod wheel, channel aftertouch */
     uint8_t ex_off;              /* 127 - CC11 expression (0: full, the MIDI default) */
@@ -390,6 +402,13 @@ typedef struct {
 static track_t trk[NTRK];        /* the instrument: four parts */
 static song_t song;
 #define TSEL (&trk[song.sel])    /* the selected track */
+/* a sound load under way (voice.c, "the old sound"): snd_busy: the main loop is writing track k's sound (nests: ui.c
+ * load_begin / load_end). snd_pend: what the part plays is still the old sound, whole; t->p holds the new one */
+static volatile uint8_t snd_busy[NTRK];
+static inline int snd_pend(const track_t *t)
+{
+    return snd_busy[(uint32_t)(t - trk) % NTRK] || t->xf_on || t->eng_req != t->engine;
+}
 /* MIDI IN TRACK: track i's channel 0..15, MCH_OMNI or MCH_OFF (song.mch), and set */
 static inline uint32_t mch_get(uint32_t i)
 {
@@ -416,6 +435,8 @@ static inline uint32_t swing_step_len(const track_t *t, uint32_t base, uint32_t 
 
 /* ----------------------------------------------------------- system --- */
 #define RING_PUBLISH() __asm__ volatile("" ::: "memory")   /* slot store before the index update */
+static inline void snd_hold(const track_t *t) { snd_busy[(uint32_t)(t - trk) % NTRK]++; RING_PUBLISH(); }
+static inline void snd_free(const track_t *t) { RING_PUBLISH(); snd_busy[(uint32_t)(t - trk) % NTRK]--; }
 static volatile uint32_t fm1_ms;  /* milliseconds since boot (TIMER4-based, TIMER5 ISR in main.c) */
 /* boot-loop guard (main.c): two boots in a row that die in the first 30 s -> UBOOT */
 #define BOOTGUARD_MAGIC 0x42475244u

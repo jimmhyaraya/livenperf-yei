@@ -15,7 +15,8 @@
  * [15][11]: PRESETS > LIST's category (1.2, Discussion #90, ui.c ui_lcat: 0 none = ALL / FAV as favorites.filter says);
  * [15][0..9], [12] (1.6, #244: CUSTOM, a palette of the user's: five RGB565 colours little endian, flags: ui.c ui_cpal); older
  * firmware keeps the bytes as saved and shows the built-in palette in persist_t.palette.
- * [1][24..28] (Yei 0.2): VELOCITY per synth (yei_velo.h; row 1 is the retired DIGITAL's, its favourites byte 0 alone).
+ * [1][24..28] (Yei 0.2): VELOCITY per synth (yei_velo.h; row 1 is the retired DIGITAL's, its favourites byte 0 alone);
+ * 0.3 MIN MAX [1][8..17], 0.4 J-CZ1 J-B3 [1][18..21, 29..30], BEND [1][1..7].
  * [15][14..23]: the FX layer's key map (1.2, ui_layer.c fx_keys: 16 white keys x 5 bits, perform.c perf_map_of; 0 = the
  * key's default, an unknown code too: kept as saved, a later firmware's effect survives a round trip here).
  * MENU's flags (ui.c PREF_*) are append-only bits whose 0 is the default: BPM LOCK (16) is clear in every older setting
@@ -97,7 +98,7 @@ static int settings_import(persist_t *p, int n)
 #endif
     if (p->panel.magic == PANEL_MAGIC) panel = p->panel;
 #if defined(YEI_VELO_H) && !FELUCCA_FM4
-    velo_import(p->favorites.factory[VELO_ROW]);        /* Yei 0.2: VELOCITY per synth (yei_velo.h; 0 = the defaults) */
+    velo_import((const uint8_t (*)[32])p->favorites.factory);        /* Yei 0.2: VELOCITY per synth (yei_velo.h; 0 = the defaults) */
 #endif
     return current ? 1 : 2;
 }
@@ -116,6 +117,6 @@ static void settings_export(persist_t *p)
     memcpy(&p->favorites, &favorites, sizeof favorites);
 #endif
 #if defined(YEI_VELO_H) && !FELUCCA_FM4
-    velo_export(p->favorites.factory[VELO_ROW]);        /* (0.3: the curve, MIN and MAX) */
+    velo_export(p->favorites.factory);        /* (0.3: the curve, MIN and MAX) */
 #endif
 }

@@ -723,7 +723,7 @@ static void input_on(track_t *t, uint32_t note, uint32_t vel)
         rec_note(t, note, vel);
     if (t->p[P_AMODE])
         arp_add(t, note);
-    else if (YEI && t->p[P_AHOLD])
+    else if (YEI_HOLD_SOLO && t->p[P_AHOLD])
         hold_on(t, note, vel);                      /* Yei 0.2: HOLD without the ARP */
     else
         trk_note_on(t, note, vel);
@@ -743,7 +743,7 @@ static void input_off(track_t *t, uint32_t note)
     }
     rec_release(t, note);
     arp_remove(t, note);                            /* both: the note may have started in the */
-    if (YEI && t->p[P_AHOLD] && !t->p[P_AMODE] && hold_has(t, note))
+    if (YEI_HOLD_SOLO && t->p[P_AHOLD] && !t->p[P_AMODE] && hold_has(t, note))
         return;                                     /* (Yei 0.2: HOLD without the ARP keeps it sounding) */
     trk_note_off(t, note);                          /* other mode (ARP switched while held) */
 }
@@ -906,6 +906,34 @@ static void ext_keys_block(void)
 }
 #endif
 
+#if YEI
+/* Yei 0.5: J-BEAT's pads strike a drum (yei_panels_beat.c): the UI queues the note, the audio side plays it on the
+ * track at the next block (as a key: a hit, the note-off at once: a drum's hit is its own envelope, engine_t.oneshot) */
+#define YEI_HIT_Q 8u
+static volatile uint16_t yei_hit_q[YEI_HIT_Q];
+static volatile uint8_t yei_hit_w;
+static uint8_t yei_hit_r;
+static void yei_hit(const track_t *t, uint32_t note, uint32_t vel)   /* (UI) */
+{
+    if ((uint8_t)(yei_hit_w - yei_hit_r) >= YEI_HIT_Q)
+        return;
+    yei_hit_q[yei_hit_w % YEI_HIT_Q] = (uint16_t)((note & 127u) | (vel & 127u) << 7 | ((uint32_t)(t - trk) % NPART) << 14);
+    RING_PUBLISH();
+    yei_hit_w++;
+}
+static void yei_hits_block(void)                        /* (audio) */
+{
+    while (yei_hit_r != yei_hit_w) {
+        uint32_t v = yei_hit_q[yei_hit_r % YEI_HIT_Q];
+        track_t *t = &trk[(v >> 14) % NPART];
+        yei_hit_r++;
+        if (ENGINES[eng_idx(t->eng_req)]->oneshot) {
+            trk_note_on(t, v & 127u, (v >> 7) & 127u);   /* (the synth's VELOCITY curve: voice.c) */
+            trk_note_off(t, v & 127u);
+        }
+    }
+}
+#endif
 static void keyboard_block(void)
 {
     uint32_t cur = fm1_in.notes, ch, k;
@@ -1358,7 +1386,7 @@ static int32_t midi_slot(uint32_t ch)      /* the track channel ch plays, -1 non
     uint32_t i;
     if (b != -2)
         return b >= 0 && ch - (uint32_t)b < NPART ? (int32_t)(ch - (uint32_t)b) : -1;
-    for (i = 0; i < NPART; i++) {
+    for (i = 0; i < (YEI ? 1u : NPART); i++) {    /* (Yei 0.4, QA N-01: one synth, track 1 only; 2..4 are hidden) */
         uint32_t c = mch_get(i);
         if (c == ch)
             return (int32_t)i;
@@ -1473,7 +1501,12 @@ static void smk_wheels_block(void)
     }
     if (b != lb) {
         const midi_channel_t *c = midi_channel(mc);
+#if YEI                                                 /* (0.4) the synth's own BEND (yei_velo.h) */
+        int32_t range = bend_semis(trk[sel].engine, 0) ? (int32_t)bend_semis(trk[sel].engine, 0) * 256 :
+                        ((int32_t)c->semis * 100 + c->cents) * 256 / 100;
+#else
         int32_t range = ((int32_t)c->semis * 100 + c->cents) * 256 / 100;
+#endif
         uint32_t u = (uint32_t)(b + 8192);
         lb = b;
         if (!drum_track(&trk[sel]))
@@ -1622,13 +1655,14 @@ static void events_block(uint32_t n)
             t->arp_phys = 0;
             arp_forget(t);
         } else if ((lr >> i) & 1u) {                  /* a preset load (Yei): the old sound's notes end; the keys and */
-            trk_all_off(t);                           /* the ARP's chord stay (the arp's next step on the new sound, */
+            trk_load_off(t);                          /* the ARP's chord stay (the arp's next step on the new sound, */
             arp_forget(t);                            /* in time), a key held without the ARP sounds on the new one */
             if (!t->p[P_AMODE] && !t->armp) {
-                if (YEI && t->p[P_AHOLD] && t->aholdp)
+                if (YEI_HOLD_SOLO && t->p[P_AHOLD] && t->aholdp)
                     hold_sound(t);                    /* Yei 0.2: HOLD's notes (the keys down among them) go on */
                 else
                     arp_keys(t, 0);
+                trk_load_held(t);
             }
         }
         engine_block(t);                              /* engine switch: fade, then switch (voice.c) */
@@ -1643,13 +1677,11 @@ static void events_block(uint32_t n)
         if (t->armp && !t->p[P_AMODE]) {
             if (t->arp_note)
                 arp_silence(t);
-            if (YEI && t->p[P_AHOLD] && t->aholdp)
-                hold_sound(t);                        /* Yei 0.2: HOLD on: the latched chord sounds on, held */
-            else {
-                t->nheld = 0;
-                t->arp_phys = 0;
-                arp_keys(t, 0);
-            }
+            t->nheld = 0;                             /* (Yei 0.4, Jim: with HOLD on too, the latched chord goes; */
+            t->arp_phys = 0;                          /* HOLD stays on and holds the next chord played) */
+            if (YEI && !YEI_HOLD_SOLO)
+                t->p[P_AHOLD] = 0;                    /* (0.5, JJ: HOLD only with the ARP: the ARP off, HOLD off) */
+            arp_keys(t, 0);
         } else if (!t->armp && t->p[P_AMODE]) {
             if (YEI && t->p[P_AHOLD] && t->aholdp && t->nheld) {   /* Yei 0.2: HOLD's notes become the latched arp chord */
                 uint8_t nh = t->nheld;
@@ -1659,7 +1691,7 @@ static void events_block(uint32_t n)
                 t->arp_idx = 0xFFFFFFFFu;
             } else
                 arp_keys(t, 1);                       /* YEI-A-07: ARP on with keys down: it plays them */
-        } else if (YEI && !t->aholdp && t->p[P_AHOLD] && !t->p[P_AMODE])
+        } else if (YEI_HOLD_SOLO && !t->aholdp && t->p[P_AHOLD] && !t->p[P_AMODE])
             arp_keys(t, 2);                           /* Yei 0.2: HOLD on, no ARP: the notes down now are held */
         else if (t->aholdp && !t->p[P_AHOLD] && t->p[P_AMODE]) {
             arp_keys(t, 2);                           /* HOLD released: the latched chord goes, the keys still down
@@ -1673,6 +1705,9 @@ static void events_block(uint32_t n)
     }
 #if BOARD_SMK37
     smk_wheels_block();
+#endif
+#if YEI
+    yei_hits_block();
 #endif
     keyboard_block();
     while (mi_r != mi_w) {                            /* USB-MIDI (and TRS) in */
@@ -1722,3 +1757,4 @@ static void events_block(uint32_t n)
     if (song.playing)
         song.tick++;
 }
+#include "quiet.c"                /* Yei 0.6: is anything heard? (the flash writes wait for silence) */

@@ -12,6 +12,196 @@
  * above A4 the gain added past the saturation falls with the pitch (1/f), so the top notes fold less. */
 static const char *const N_PD_WAVE[] = {"SAW", "SQR", "PLS", "DSIN", "SPLS", "RSAW", "RTRI", "RTRP"};
 static const char *const N_PD_WAVE2[] = {"-", "SAW", "SQR", "PLS", "DSIN", "SPLS", "RSAW", "RTRI", "RTRP"};
+#if FELUCCA_JUNO
+/* Yei Edition (J-CZ1, group Z): the Yei's PHASE is the mid-80s phase-distortion sound generator's own
+ * arithmetic (0.6; shared with LIVEnPERF: shared/engines/je_cz1.c; up to 0.6 it was Felucca's engine below with a few changes: against recordings of the instrument it
+ * sounded noticeably different). Felucca's PHASE, below, is the other builds'.
+ * J-CZ1's sounds: three banks of 8 (classic, pads, bass / lead), INIT last as the other synths'; classic patches of
+ * that kind of synth, our own. The table's eight values are E0..E7; the rest of a sound (its level, the DCW
+ * envelope, line 2, key follow, the pitch envelope, the vibrato) is CZ_X. No delay, reverb or drive
+ * (jr106.c plays a factory sound dry); the chorus only where the sound is a pad's.
+ * PD Brass and PD Strings are fitted to recordings of the instrument's factory brass and strings (one saw on both
+ * lines 12 cents apart; the brass's DCW starts open and closes in ~1 s, the strings' stays open; the vibrato, the
+ * strings' only, has no delay).
+ * (tools/gen_yei_names.py reads the names from this table: the first PHASE_PRESETS of the file) */
+static const preset_t PHASE_PRESETS[] = {
+    /* name, {WAVE, WAVE2, DCW, ENV, DTN, LINE, SUB, FOLD}, {A D S R}, fenv, mono, FX(DIST, CHORUS, DELAY, REVERB) */
+    {"PD Brass", {0, 0, 49, 78, 12, 0, 0, 0}, {38, 96, 118, 72}, 0, 0, FX(0, 0, 0, 0)},
+    {"PD Strings", {0, 0, 115, 12, 12, 0, 0, 0}, {36, 100, 120, 80}, 0, 0, FX(0, 50, 0, 0)},
+    {"PD E.Piano", {0, 0, 16, 84, 2, 0, 0, 0}, {0, 106, 0, 64}, 0, 0, FX(0, 30, 0, 0)},
+    {"PD Sub Bass", {0, 0, 30, 90, 0, 0, 0, 0}, {0, 96, 100, 36}, 0, 1, FX(0, 0, 0, 0)},
+    {"Reso Lead", {5, 0, 36, 70, 5, 0, 0, 0}, {14, 90, 115, 50}, 0, 1, FX(0, 0, 0, 0)},
+    {"Glass Bell", {0, 0, 10, 50, 0, 1, 0, 0}, {0, 110, 0, 100}, 0, 0, FX(0, 0, 0, 0)},
+    {"PD Organ", {3, 0, 64, 0, 0, 0, 0, 0}, {0, 127, 127, 24}, 0, 0, FX(0, 45, 0, 0)},
+    {"Clavi", {2, 0, 70, 57, 0, 0, 0, 0}, {0, 88, 0, 30}, 0, 0, FX(0, 0, 0, 0)},
+    {"Soft Pad", {0, 4, 70, 20, 9, 0, 0, 0}, {80, 100, 118, 88}, 0, 0, FX(0, 60, 0, 0)},
+    {"Saw Pad", {0, 0, 100, 20, 12, 0, 0, 0}, {76, 100, 115, 86}, 0, 0, FX(0, 50, 0, 0)},
+    {"Sweep Pad", {5, 0, 16, 100, 7, 0, 0, 0}, {70, 110, 110, 92}, 0, 0, FX(0, 40, 0, 0)},
+    {"Air Pad", {6, 0, 40, 24, 0, 2, 0, 0}, {66, 100, 110, 84}, 0, 0, FX(0, 50, 0, 0)},
+    {"Wire Pad", {4, 7, 80, 36, 7, 0, 0, 0}, {56, 96, 105, 84}, 0, 0, FX(0, 30, 0, 0)},
+    {"Ring Pad", {3, 0, 50, 30, 5, 1, 0, 0}, {74, 100, 110, 90}, 0, 0, FX(0, 40, 0, 0)},
+    {"Digi Harp", {2, 5, 60, 67, 0, 0, 0, 0}, {0, 102, 0, 88}, 0, 0, FX(0, 0, 0, 0)},
+    {"Bright Keys", {1, 0, 40, 80, 5, 0, 0, 0}, {0, 100, 50, 60}, 0, 0, FX(0, 30, 0, 0)},
+    {"PD Bass", {5, 0, 14, 110, 0, 0, 0, 0}, {0, 94, 80, 30}, 0, 1, FX(0, 0, 0, 0)},
+    {"Square Bass", {1, 0, 30, 90, 0, 0, 0, 0}, {0, 92, 90, 30}, 0, 1, FX(0, 0, 0, 0)},
+    {"PD Lead", {4, 0, 96, 26, 8, 0, 0, 0}, {8, 90, 115, 50}, 0, 1, FX(0, 0, 0, 0)},
+    {"Sqr Lead", {1, 0, 100, 20, 6, 0, 0, 0}, {6, 90, 115, 50}, 0, 1, FX(0, 0, 0, 0)},
+    {"Reso Sweep", {7, 0, 10, 117, 4, 0, 0, 0}, {0, 112, 70, 84}, 0, 0, FX(0, 0, 0, 0)},
+    {"Metal", {6, 5, 90, 30, 0, 1, 0, 0}, {0, 98, 0, 84}, 0, 0, FX(0, 0, 0, 0)},
+    {"Pluck", {5, 0, 10, 117, 3, 0, 0, 0}, {0, 88, 0, 60}, 0, 0, FX(0, 0, 0, 0)},
+    {"Init", {0, 0, 60, 64, 0, 0, 0, 0}, {0, 64, 127, 30}, 0, 0, FX(0, 0, 0, 0)},
+};
+#include "je.h"
+/* where the engine's values are: E0..E7 as Felucca's PHASE (LINE gained NOISE); the rest in the track's OP ENV / OP LEVEL
+ * values (P_FM1.. P_FM4: DIGITAL's, unused in the Yei), whose defaults are what J-CZ1 did before (a sound stored with 0.6
+ * or earlier has them all at their defaults) */
+#define CZ_W1 P_E0
+#define CZ_W2 P_E1
+#define CZ_DCW P_E2
+#define CZ_ENV P_E3
+#define CZ_DTN P_E4
+#define CZ_LINE P_E5
+#define CZ_SUB P_E6
+#define CZ_FOLD P_E7
+#define CZ_DA P_FM1_ATK          /* the DCW envelope (0 0 127 0) */
+#define CZ_DD P_FM1_DEC
+#define CZ_DS P_FM1_SUS
+#define CZ_DR P_FM1_REL
+#define CZ_DLINK P_FM1_LEVEL     /* >= 64: it is the amp's (ATK DEC SUS REL, the faders) */
+#define CZ_L2W P_FM2_ATK         /* line 2: wave, interval, level, share of DCW, fade */
+#define CZ_L2P P_FM2_DEC
+#define CZ_L2L P_FM2_SUS
+#define CZ_L2D P_FM2_LEVEL
+#define CZ_L2T P_FM3_SUS
+#define CZ_L1L P_FM3_LEVEL       /* line 1's level and share of DCW */
+#define CZ_L1D P_FM4_LEVEL
+#define CZ_KFW P_FM2_REL         /* key follow: DCW, DCA */
+#define CZ_KFA P_FM3_ATK
+#define CZ_HW P_FM4_DEC          /* 1: the output's treble, the instrument's (the factory sounds; before 0.6.4: 0) */
+#define CZ_PT P_FM3_DEC          /* the pitch envelope: time, height */
+#define CZ_PA P_FM3_REL
+#define CZ_MEM(t) ((cz_part_t *)ENG_MEM((uint32_t)((t) - trk) % NPART))
+/* the volume's steps: the tables' (ENV SYNC does not reach J-CZ1) */
+#define CZ_ENVK(t) ((const uint32_t[3]){ENV_LIN[(t)->p[P_ATK] & 127], ENV_EXP[(t)->p[P_DEC] & 127], ENV_EXP[(t)->p[P_REL] & 127]})
+#define CZ_SYNCED(t) 0
+#define CZ_FADING(t) 0
+#define CZ_SOFT_REL 0
+#include JE_SRC(je_cz1.c)
+ENG_MEM_FITS("CZ", sizeof(cz_part_t));
+#define YEI_SWG CZ_SWG           /* Q8 a block: a switched value's glide in an engine (eng_dual.c's BALANCE too) */
+
+/* the track's values above as the knobs, the editor and a load see them on a J-CZ1 track (params.c track_desc,
+ * param_desc_of): TP's ranges or narrower, TP's defaults */
+static const param_desc_t CZ_PD[15] = {
+    {"DATK", F_TIME, 0, 127, 0, 0, 0}, {"DDEC", F_TIME, 0, 127, 0, 0, 0}, {"DSUS", F_PCT, 0, 127, 127, 0, 0},
+    {"DREL", F_TIME, 0, 127, 0, 0, 0}, {"DAMP", F_PCT, 0, 127, 127, 0, 0},
+    {"L2W", F_ENUM, 0, 8, 0, N_CZ_L2W, 0}, {"L2P", F_SEMI, 0, 48, 0, 0, 0}, {"L2L", F_PCT, 0, 127, 127, 0, 0},
+    {"KFW", F_INT, 0, 9, 0, 0, 0}, {"L2D", F_PCT, 0, 127, 127, 0, 0},
+    {"KFA", F_INT, 0, 9, 0, 0, 0}, {"PTIM", F_TIME, 0, 127, 0, 0, 0}, {"L2T", F_TIME, 0, 127, 127, 0, 0},
+    {"PENV", F_INT, 0, 127, 0, 0, 0}, {"L1L", F_PCT, 0, 127, 127, 0, 0},
+};
+static const param_desc_t CZ_PD_L1D = {"L1D", F_PCT, 0, 127, 127, 0, 0};
+static const param_desc_t *cz_desc(uint32_t id)     /* 0: the common one */
+{
+    return id >= P_FM1_ATK && id <= P_FM3_LEVEL ? &CZ_PD[id - P_FM1_ATK] : id == P_FM4_LEVEL ? &CZ_PD_L1D : 0;
+}
+
+/* ---------------------------------------------------------------- the factory sounds' rest --- */
+/* what a J-CZ1 preset sets past Felucca's preset_t (engines.c yei_preset_x -> cz_preset_x): its level, the DCW
+ * envelope, line 2, the key follows, the pitch envelope and the vibrato */
+typedef struct {
+    uint8_t lv;                  /* LEVEL (tools/yei_levels.py writes it) */
+    int8_t tr;                   /* RANGE (P_TRANS): -12 = 16' */
+    uint8_t own, da, dd, ds, dr; /* the DCW envelope: own = 1 its A D S R, 0 the faders' */
+    uint8_t l1d;                 /* line 1's share of DCW */
+    uint8_t l2w, l2p, l2l, l2d, l2t;   /* line 2: wave (0 line 1's), semitones up, level, share of DCW, fade (127 none) */
+    uint8_t kfw, kfa;            /* key follow: DCW, DCA */
+    uint8_t pt, pa;              /* the pitch envelope: time, height */
+    uint8_t vib, rate, dly;      /* LFO > PITCH, the LFO's rate and delay (0 0 0: the track's defaults) */
+} cz_px_t;
+static const cz_px_t CZ_X[NELEM(PHASE_PRESETS)] = {
+    /* lv, RANGE, {own, DCW A D S R}, line 1's DCW, line 2 {wave, interval, level, DCW, fade}, key follow {DCW, DCA},
+     * pitch {time, height}, vibrato {depth, rate, delay} */
+    {62, 0, 1, 60, 100, 28, 80, 127, 0, 0, 127, 127, 127, 1, 0, 0, 0, 0, 0, 0},         /* PD Brass */
+    {62, 0, 1, 30, 100, 100, 80, 127, 0, 0, 127, 127, 127, 0, 0, 0, 0, 1, 87, 0},       /* PD Strings */
+    {77, 0, 1, 0, 86, 0, 60, 127, 4, 12, 70, 20, 74, 4, 5, 0, 0, 0, 0, 0},              /* PD E.Piano */
+    {78, -12, 1, 0, 72, 30, 40, 20, 0, 12, 100, 127, 127, 0, 0, 0, 0, 0, 0, 0},         /* PD Sub Bass */
+    {77, 0, 1, 24, 88, 40, 60, 127, 1, 0, 70, 80, 127, 3, 0, 0, 0, 1, 92, 98},          /* Reso Lead */
+    {74, 0, 1, 0, 96, 0, 90, 127, 1, 22, 127, 40, 127, 3, 4, 0, 0, 0, 0, 0},            /* Glass Bell */
+    {66, 0, 0, 0, 0, 127, 0, 127, 4, 7, 60, 20, 127, 0, 0, 0, 0, 0, 0, 0},              /* PD Organ */
+    {73, 0, 1, 0, 70, 30, 30, 127, 5, 0, 100, 127, 127, 3, 4, 0, 0, 0, 0, 0},           /* Clavi */
+    {63, 12, 1, 92, 100, 80, 90, 127, 0, 0, 127, 127, 127, 3, 0, 0, 0, 1, 88, 100},     /* Soft Pad */
+    {63, 0, 1, 86, 104, 70, 86, 127, 0, 0, 127, 127, 127, 4, 0, 0, 0, 0, 0, 0},         /* Saw Pad */
+    {69, 0, 1, 104, 110, 35, 96, 127, 1, 0, 100, 90, 127, 2, 0, 0, 0, 0, 0, 0},         /* Sweep Pad */
+    {73, 0, 1, 76, 100, 60, 84, 127, 7, 0, 110, 127, 127, 0, 0, 0, 0, 0, 0, 0},         /* Air Pad */
+    {71, 12, 1, 66, 100, 60, 84, 127, 0, 0, 127, 127, 127, 3, 0, 0, 0, 0, 0, 0},        /* Wire Pad */
+    {69, 0, 1, 86, 100, 70, 90, 127, 1, 12, 127, 80, 127, 3, 0, 0, 0, 0, 0, 0},         /* Ring Pad */
+    {76, 12, 1, 0, 80, 0, 70, 127, 0, 12, 60, 127, 90, 4, 5, 0, 0, 0, 0, 0},            /* Digi Harp */
+    {64, 0, 1, 0, 78, 30, 60, 127, 0, 0, 127, 127, 127, 4, 4, 0, 0, 0, 0, 0},           /* Bright Keys */
+    {78, -12, 1, 0, 72, 10, 40, 127, 1, 0, 110, 70, 127, 0, 0, 0, 0, 0, 0, 0},          /* PD Bass */
+    {75, -12, 1, 0, 74, 20, 40, 50, 0, 12, 90, 127, 127, 0, 0, 0, 0, 0, 0, 0},          /* Square Bass */
+    {69, 0, 1, 16, 90, 60, 60, 127, 0, 0, 127, 127, 127, 3, 0, 0, 0, 1, 92, 96},        /* PD Lead */
+    {64, 0, 1, 10, 88, 70, 60, 127, 0, 0, 127, 127, 127, 3, 0, 0, 0, 1, 91, 98},        /* Sqr Lead */
+    {67, 0, 1, 0, 108, 0, 84, 127, 0, 0, 127, 127, 127, 2, 0, 0, 0, 0, 0, 0},           /* Reso Sweep */
+    {80, 0, 1, 0, 96, 30, 80, 127, 8, 17, 127, 127, 127, 0, 3, 0, 0, 0, 0, 0},          /* Metal */
+    {75, 0, 1, 0, 64, 0, 60, 127, 1, 0, 90, 60, 127, 3, 5, 0, 0, 0, 0, 0},              /* Pluck */
+    {59, 0, 0, 0, 0, 127, 0, 127, 0, 0, 127, 127, 127, 0, 0, 0, 0, 0, 0, 0},            /* Init */
+};
+static void cz_preset_x(int16_t *p, uint32_t pi)
+{
+    const cz_px_t *x;
+    if (pi >= NELEM(CZ_X))
+        return;
+    x = &CZ_X[pi];
+    p[P_LEVEL] = x->lv;
+    p[P_TRANS] = x->tr;
+    p[CZ_DLINK] = x->own ? 0 : 127;
+    p[CZ_DA] = x->da;
+    p[CZ_DD] = x->dd;
+    p[CZ_DS] = x->ds;
+    p[CZ_DR] = x->dr;
+    p[CZ_L1D] = x->l1d;
+    p[CZ_L2W] = x->l2w;
+    p[CZ_L2P] = x->l2p;
+    p[CZ_L2L] = x->l2l;
+    p[CZ_L2D] = x->l2d;
+    p[CZ_L2T] = x->l2t;
+    p[CZ_KFW] = x->kfw;
+    p[CZ_KFA] = x->kfa;
+    p[CZ_PT] = x->pt;
+    p[CZ_PA] = x->pa;
+    p[CZ_HW] = 1;
+    if (x->vib) {
+        p[P_LD_PIT] = x->vib;
+        p[P_LRATE] = x->rate;
+        p[P_LFADE] = x->dly;
+    }
+}
+
+static const engine_t ENG_PHASE = {
+    .name = "PHASE",
+    .page_title = {"PHS", "LINE"},
+    .edit = {
+        {"WAVE", F_ENUM, 0, 7, 0, N_PD_WAVE, 0},
+        {"WAVE2", F_ENUM, 0, 8, 0, N_PD_WAVE2, 0},
+        {"DCW", F_PCT, 0, 127, 60, 0, 0},
+        {"ENV", F_PCT, 0, 127, 64, 0, 0},
+        {"DTN", F_INT, 0, 127, 0, 0, "ct"},
+        {"LINE", F_ENUM, 0, 2, 0, N_CZ_LINE, 0},      /* (0.6: NOISE) */
+        {"SUB", F_PCT, 0, 127, 0, 0, 0},
+        {"FOLD", F_PCT, 0, 127, 0, 0, 0},
+    },
+    .presets = PHASE_PRESETS,
+    .npresets = NELEM(PHASE_PRESETS),
+    .note_on = cz_note_on,
+    .render = cz_render,
+    .amp = cz_amp,
+    .mem = sizeof(cz_part_t),
+    .keep = 0xF3,                /* a retrigger goes on from the envelopes' levels, FOLD's blocker, the last DCW and
+                                  * waves (s[2], s[3]: cz_note_on) */
+    .knob = {P_E2, P_E3, P_E4, P_REL},
+};
+#else
 static const char *const N_PD_LINE[] = {"MIX", "RING"};
 
 static inline int32_t pd_cos(uint32_t ph16)             /* -cos, Q15, from the 16-bit PD phase */
@@ -130,6 +320,7 @@ static void phase_note_on(track_t *t, voice_t *v)
     v->s[4] = t->p[P_E7] > 0 ? 0 : PD_UNFOLDED;   /* FOLD's DC blocker (only FOLD > 0 reads them; kept on a */
     v->s[5] = 0;                                   /* retrigger: .keep) */
     v->s[6] = 163;               /* FOLD's last gain (phase_xfade): FOLD 1's, PD_FOLD_G0, until a folded block */
+    v->s[7] = 0;                 /* (Yei 0.4) the waves / lines last rendered (pd_sig): none yet */
 }
 
 /* FOLD's gain (Q8) for a block: 0.64x at FOLD 1 (sin(pi/2 x) then has a small-signal gain of 1: a soft saturation),
@@ -146,14 +337,28 @@ static inline uint32_t pd_fold_gain(uint32_t fold, uint32_t inc)
 
 /* the loop: fg 0 (a constant: phase_render's loop, the code as it always was), fg > 0 the fold gain (phase_render_f's
  * own copy: the loop without FOLD gains nothing) */
-static inline __attribute__((always_inline)) void phase_loop(track_t *t, voice_t *v, int32_t *out, uint32_t n,
-                                                            const vmod_t *m, uint32_t fg)
+/* the waves and lines a voice plays (WAVE, WAVE2, LINE 2 on, RING), 1 + ..: a change of it, a sounding voice's, is
+ * crossfaded over a block (Yei 0.4, QA A-02 / A-04: the wave pads, RING and DETUNE crossing 0 clicked) */
+#define YEI_SWG 512                    /* (Yei 0.5) Q8 a block: a switched value's glide in the engine */
+static inline int32_t pd_sig(const int16_t *p)
+{
+    return 1 + (p[P_E0] & 7) + ((p[P_E1] & 15) << 3) + ((p[P_E5] != 0) << 7) + ((p[P_E4] != 0 || p[P_E5]) << 8);
+}
+static inline __attribute__((always_inline)) void phase_loop_s(track_t *t, voice_t *v, int32_t *out, uint32_t n,
+                                                              const vmod_t *m, uint32_t fg, int32_t sg)
 {
     const int16_t *p = t->p;
     uint32_t w1 = (uint32_t)p[P_E0] & 7u, w2 = (uint32_t)p[P_E1], i;
     int32_t depth = (p[P_E2] << 8) + m->cutoff + mulq15(m->envq15, p[P_E3] * 256);
     uint32_t dcw, inc = m->inc, inc2;
     int32_t det = p[P_E4], line2 = det != 0 || p[P_E5], ring = p[P_E5], sub = p[P_E6] * 200;
+    if (sg) {                                                /* (another sig's waves and lines: the crossfade's old) */
+        sg--;
+        w1 = (uint32_t)sg & 7u;
+        w2 = ((uint32_t)sg >> 3) & 15u;
+        ring = (sg >> 7) & 1;
+        line2 = (sg >> 8) & 1;
+    }
     int32_t d16 = det * 16 / 100, rem = det * 16 - d16 * 100;   /* (cents_inc(), written out: the host
                                                                  * compiler makes the loop slower with it) */
     uint32_t ph0 = v->ph[0], ph1 = v->ph[1], ph2 = v->ph[2];
@@ -208,6 +413,7 @@ static inline __attribute__((always_inline)) void phase_loop(track_t *t, voice_t
         v->s[6] = (int32_t)fg;
     }
 }
+#define phase_loop(t, v, out, n, m, fg) phase_loop_s(t, v, out, n, m, fg, 0)
 static __attribute__((noinline)) void phase_render_f(track_t *t, voice_t *v, int32_t *out, uint32_t n, const vmod_t *m)
 {
     phase_loop(t, v, out, n, m, pd_fold_gain((uint32_t)t->p[P_E7], m->inc));
@@ -245,6 +451,7 @@ static __attribute__((noinline)) void phase_xfade(track_t *t, voice_t *v, int32_
         out[i] += pd_xa[i] + (pd_xb[i] - pd_xa[i]) * k / (int32_t)n;
     }
 }
+
 
 static void phase_render(track_t *t, voice_t *v, int32_t *out, uint32_t n, const vmod_t *m)
 {
@@ -287,6 +494,8 @@ static const engine_t ENG_PHASE = {
     .npresets = NELEM(PHASE_PRESETS),
     .note_on = phase_note_on,
     .render = phase_render,
-    .keep = 0x30,                /* FOLD's DC blocker (1.5.5): a retrigger does not restart it */
+    .keep = FELUCCA_JUNO ? 0xB3 : 0x30,   /* FOLD's DC blocker (1.5.5): a retrigger does not restart it; Yei 0.4 (QA
+                                  * A-03): nor the WAVE2 toggles (a cycle's wave swapped mid-way) and the last sig */
     .knob = {P_E2, P_E3, P_E4, P_REL},
 };
+#endif

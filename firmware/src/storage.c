@@ -42,6 +42,10 @@ typedef struct {
 _Static_assert(sizeof(st_hdr_t) == 32u, "storage commit record layout");
 
 static int st_read(uint32_t off, void *dst, uint32_t n);
+#ifndef ST_HUSH                                /* (storage_hw.c: the output ducked round a save, when something sounds) */
+#define ST_HUSH() 0u
+#define ST_UNHUSH(h) ((void)(h))
+#endif
 static int st_erase(uint32_t off);
 static int st_prog(uint32_t off, const void *src, uint32_t n);
 
@@ -244,13 +248,15 @@ static int st_load(uint32_t obj, void *dst, uint32_t max)
 }
 
 /* save into copy `to` (0 A, 1 B; -1: the one that is not the current copy, as st_save) */
-static int st_save_to(uint32_t obj, const void *src, uint32_t len, int to)
+static uint8_t st_p4;                           /* project 4 written (the editor): Yei's log was there (yei_last.c) */
+static int st_save_do(uint32_t obj, const void *src, uint32_t len, int to)
 {
     uint32_t seq, base, off;
     int cur, rc;
     st_hdr_t h;
     if (obj >= OBJ_COUNT || len > ST_PAYLOAD_MAX || to > 1)
         return -1;
+    st_p4 |= obj == OBJ_PROJECT0 + 3u;
     cur = st_current(obj, &h);
     seq = cur < 0 ? 0u : h.seq;
     if (to < 0)
@@ -284,4 +290,11 @@ static int st_save_to(uint32_t obj, const void *src, uint32_t len, int to)
     return 0;
 }
 
+static int st_save_to(uint32_t obj, const void *src, uint32_t len, int to)
+{
+    uint32_t h = ST_HUSH();                            /* (one duck round the erase and the pages) */
+    int rc = st_save_do(obj, src, len, to);
+    ST_UNHUSH(h);
+    return rc;
+}
 static int st_save(uint32_t obj, const void *src, uint32_t len) { return st_save_to(obj, src, len, -1); }

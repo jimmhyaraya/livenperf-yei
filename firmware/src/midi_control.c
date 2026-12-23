@@ -37,7 +37,12 @@ static uint32_t midi_targets(uint32_t ch)
 
 static void midi_expression(track_t *t, const midi_channel_t *c)
 {
+#if YEI                                                 /* (0.4) a Yei synth's own BEND (yei_velo.h) */
+    int32_t range = bend_semis(t->engine, 0) ? (int32_t)bend_semis(t->engine, 0) * 256 :
+                    ((int32_t)c->semis * 100 + c->cents) * 256 / 100;
+#else
     int32_t range = ((int32_t)c->semis * 100 + c->cents) * 256 / 100;
+#endif
     if (drum_track(t))
         return;
     midi_bend_target[trk_index(t)] = (int32_t)c->bend * range / (c->bend < 0 ? 8192 : 8191);
@@ -190,7 +195,7 @@ static void midi_silence_track(uint32_t track)
     t->seq_n = t->seq_hold = t->slide_glide = 0;
     for (i = 0; i < NVOICE; i++)
         if (t->v[i].active)
-            voice_kill(&t->v[i]);             /* one-block fade, regardless of RELEASE */
+            voice_kill(&t->v[i]);             /* a 3 ms fade, regardless of RELEASE */
     sl[track].rec = sl[track].loop = 0;       /* do not keep replaying captured sound */
     midi_forget_track(track);
 }
@@ -229,6 +234,8 @@ static const uint8_t MIDI_CC_ENG[NENGINES] = {
     0x56,                                             /* JUNO CUT RES */
     0x67, 0x78,                                       /* Yei Edition: LADDER CUT EMPH, POLYMOD CUT RES */
     0x56,                                             /* Yei Edition: DUAL BRI RES */
+    0x00,                                             /* Yei Edition 0.4: TONE - */
+    0x00, 0x56, 0x56,                                 /* Yei Edition 0.6: 18 (nothing), OBX CUT RES, JU8 CUT RES */
 #endif
 };
 #if YEI

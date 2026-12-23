@@ -323,6 +323,9 @@ static void proj_phys(project_t *q)
  * over to FM6's macros. Idempotent */
 static void proj_fm4(project_t *q)
 {
+#if YEI_LEAN                                            /* Yei 0.4: no DIGITAL / FM6 imports */
+    return;
+#endif
 #if !FELUCCA_FM4
     uint32_t k, i, n, hit = 0;
     for (k = 0; k < NTRK; k++) {
@@ -774,7 +777,7 @@ static int proj_unpack(project_t *q, const uint8_t *b, uint32_t st)
 static void proj_legacy_drums(track_t *t)
 {
     static const uint8_t FX_DEF[4] = {0, 24, 28, 36};
-    const preset_t *pr = &ENGINES[ENGI_DRUM]->presets[0];
+    const preset_t *pr = &DRUM_PRESETS[0];             /* (Yei 0.4: DRUM is not in ENGINES there) */
     uint32_t i;
     t->eng_req = ENGI_DRUM;
     t->preset = 0;
@@ -1248,29 +1251,59 @@ static uint32_t chain_prepare(void)
     return 0;
 }
 
-static void settings_poll(void)
-{
 #if FELUCCA_FLASH
+static void settings_write(void)
+{
     persist_t p;
-#if FELUCCA_SLICE
-    slc_store_poll();                              /* SLICE's slices edited on the SLICES page */
-#endif
-    if (!persist_pending || !flash_ok || transport_busy() ||
-        (persist_pending == 2u && (uint32_t)(fm1_ms - persist_retry_ms) < 1000u))
-        return;
+    int rc;
     p = persist_saved;
     settings_export(&p);
     if (!memcmp(&p, &persist_saved, sizeof p)) {
         persist_pending = 0;
         return;                                    /* unchanged: no erase cycle */
     }
-    if (st_save(OBJ_SETTINGS, &p, sizeof p) == 0) {
+    if ((rc = st_save(OBJ_SETTINGS, &p, sizeof p)) == 0) {
         persist_saved = p;
         persist_pending = 0;
-    } else {
+    } else if (rc != ST_ELATER) {
         persist_pending = 2;
         persist_retry_ms = fm1_ms;
     }
+}
+#endif
+static void settings_poll(void)
+{
+#if FELUCCA_FLASH
+    static uint32_t since;                         /* (when it began to wait, 0: nothing waits) */
+    if (!persist_pending)
+        since = 0;
+    else if (!since)
+        since = fm1_ms | 1u;
+    else if (since != 1u && fm1_ms - since >= 5000u && !snd_quiet() && !ui.msg_t) {
+        ui_message("SETTINGS: WHEN QUIET");        /* (an arpeggio left in HOLD: they wait as long as it plays) */
+        since = 1u;                                /* once */
+    }
+    sv_poll();                                     /* the panel's saves that wait for silence (upreset.c) */
+#if FELUCCA_SLICE
+    slc_store_poll();                              /* SLICE's slices edited on the SLICES page */
+#endif
+    if (!persist_pending || !flash_ok || transport_busy() || !snd_rest() ||     /* (0.6: silence, quiet.c; until then */
+        (persist_pending == 2u && (uint32_t)(fm1_ms - persist_retry_ms) < 1000u))   /* the values stay in RAM) */
+        return;
+    st_soft = 1;
+    settings_write();
+    st_soft = 0;
+#endif
+}
+/* before a reset on purpose (main.c: UBOOT, an update): what still waits for silence is written now */
+static void flash_settle(void)
+{
+#if FELUCCA_FLASH
+    if (!flash_ok)
+        return;
+    sv_now();
+    if (persist_pending)
+        settings_write();
 #endif
 }
 
@@ -1300,11 +1333,20 @@ static void settings_save(void)
 #define AS_POLL_MS 250u
 #define AS_IDLE_MS 10000u
 #define AS_GAP_MS 60000u
+#if YEI
+#define AS_SOUND_GAP_MS 600000u                /* (0.6.1) only the sound changed: the preset has its own record (yei_last.c),
+                                                * so this write, which erases, is rare; the global values (TUNE, REV TYPE,
+                                                * the tempo) keep AS_GAP_MS, counted from the last write for them */
+#endif
 #define AS_RETRY_MS 30000u
 static struct {
     uint32_t saved, seen;                        /* the signature written last (or loaded at power-on), seen last */
     uint32_t t, last, poll;                      /* fm1_ms: seen changed / busy, the last write, the last check */
     uint32_t writes;                             /* (written since power-on: the host tests count them) */
+#if YEI
+    uint32_t gsaved, glast;                      /* the global values written last, when */
+    uint8_t gwrote;
+#endif
     uint8_t wrote, err;                          /* a write since power-on (last is valid); the last one failed */
 } as __attribute__((section(".pool")));
 
@@ -1346,17 +1388,45 @@ static uint32_t autosave_sig(void)
     return as_mix(h, proj_name, sizeof proj_name);
 }
 
-/* nothing going on that an erase (the audio stopped ~40 ms) would be heard in, or would race */
+
+#if YEI
+static uint32_t autosave_gsig(void)              /* the global values alone */
+{
+    uint32_t h = 2166136261u, i;
+    for (i = 0; i < G_COUNT; i++)
+        if (i != G_SLOT && i != G_NAME && i != G_LOAD && i != G_SAVE)
+            h = as_mix(h, &song.g[i], sizeof song.g[i]);
+    return h;
+}
+#endif
+static int autosave_gap(void)                    /* the write before was long enough ago */
+{
+    if (as.wrote && as.err)
+        return fm1_ms - as.last >= AS_RETRY_MS;
+#if YEI
+    if (autosave_gsig() != as.gsaved)
+        return !as.gwrote || fm1_ms - as.glast >= AS_GAP_MS;
+    return !as.wrote || fm1_ms - as.last >= AS_SOUND_GAP_MS;
+#else
+    return !as.wrote || fm1_ms - as.last >= AS_GAP_MS;
+#endif
+}
+
+/* nothing going on that an erase (the audio stopped ~40 ms) would be heard in (0.6: the effects' tails and the pauses of
+ * an arpeggio too, quiet.c), or would race */
 static int autosave_quiet(void)
 {
-    uint32_t k, i;
-    if (transport_busy() || fm1_in.notes || fm1_in.buttons)
-        return 0;
-    for (k = 0; k < NTRK; k++)
-        for (i = 0; i < NVOICE; i++)
-            if (trk[k].v[i].active)
-                return 0;
-    return 1;
+    return !transport_busy() && !fm1_in.notes && !fm1_in.buttons && snd_quiet();
+}
+/* main loop, every pass (YEI-G-05): a sector of the preset store erased ahead of the saves, after 1 s with nothing
+ * sounding, stopped */
+static void yei_idle_poll(void)
+{
+    static uint32_t busy_ms;
+    if (!autosave_quiet())
+        busy_ms = fm1_ms;
+    else if (fm1_ms - busy_ms >= 1000u && snd_rest())
+        yei_store_idle();
 }
 
 static void autosave_hold(void) { as.t = fm1_ms; }   /* the editor's transfers: their staging RAM is proj_wire */
@@ -1365,7 +1435,8 @@ static void autosave_hold(void) { as.t = fm1_ms; }   /* the editor's transfers: 
 static void autosave_poll(void)
 {
 #if FELUCCA_FLASH
-    uint32_t sig;
+    uint32_t sig, last = as.last;
+    int rc = -1;
     if (!flash_ok || fm1_ms - as.poll < AS_POLL_MS)
         return;
     as.poll = fm1_ms;
@@ -1376,15 +1447,32 @@ static void autosave_poll(void)
         return;
     }
     if (sig == as.saved || (ui_prefs & PREF_RESTORE_OFF) || fm1_ms - as.t < AS_IDLE_MS ||
-        (as.wrote && fm1_ms - as.last < (as.err ? AS_RETRY_MS : AS_GAP_MS)))
+        !autosave_gap())
         return;
     as.last = fm1_ms;
-    as.wrote = 1;
     project_capture(&proj_scratch);
     proj_wire_gen++;
-    as.err = !proj_pack(&proj_wire, &proj_scratch) || st_save(OBJ_AUTOSAVE, &proj_wire, sizeof proj_wire) != 0;
+    if (proj_pack(&proj_wire, &proj_scratch)) {
+        st_soft = 1;
+        rc = st_save(OBJ_AUTOSAVE, &proj_wire, sizeof proj_wire);
+        st_soft = 0;
+    }
+    if (rc == ST_ELATER) {                          /* (a note came in: nothing written; once it is quiet again) */
+        as.last = last;
+        as.t = fm1_ms;
+        return;
+    }
+    as.wrote = 1;
+    as.err = rc != 0;
     if (!as.err) {
         as.saved = sig;
+#if YEI
+        if (as.gsaved != autosave_gsig()) {
+            as.gsaved = autosave_gsig();
+            as.glast = as.last;
+            as.gwrote = 1;
+        }
+#endif
         as.writes++;
     }
 #endif
@@ -1413,6 +1501,9 @@ static int autosave_boot(int allowed)
     (void)allowed;
 #endif
     as.saved = as.seen = autosave_sig();
+#if YEI
+    as.gsaved = autosave_gsig();
+#endif
     as.t = fm1_ms;
     return rc;
 }

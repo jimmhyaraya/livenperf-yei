@@ -10,6 +10,7 @@
  * The settings round trip (settings_persist.c: import / export, older settings, unknown bytes, DIGITAL's favourites):
  *   cc -O1 -w -DVELO_PERSIST -Ibuild/gen -Ifirmware/src -o build/host/yei_velo_persist tests/yei_velo_test.c */
 #ifndef VELO_PERSIST
+#define YEI_CHO_MONO 1                         /* (0.3.1: the stereo chorus off: the levels as 0.1.1) */
 #define main hostsim_main
 #include "hostsim.c"
 #undef main
@@ -46,6 +47,12 @@ static void fresh(uint32_t e)
         tr_on[i] = 0;
     host_preset(t, e, 0);
     yei_preset_x(t->p, e, 0);
+    {   /* (0.6: the presets levelled again, tools/yei_levels.py: LEVEL as 0.1.1 had it, for its numbers) */
+        static const uint8_t LV[3][2] = {{ENGI_LADDER, 114}, {ENGI_POLYMOD, 114}, {ENGI_DUAL, 90}};
+        for (i = 0; i < 3u; i++)
+            if (LV[i][0] == e)
+                t->p[P_LEVEL] = LV[i][1];
+    }
     t->p[P_DLY] = t->p[P_REV] = t->p[P_DIST] = 0;
     t->p[P_PAN] = 0;
 }
@@ -105,6 +112,13 @@ int main(void)
     int base = getenv("BASELINE") != 0;
     host_tracks_init();
     if (base) {                                         /* (the table BASE: run on the code before the curves) */
+#ifdef YEI_VELO_H
+        for (s = 0; s < 5u; s++) {                      /* (on the code with them: LINEAR, as compared below) */
+            velo_set(s, s ? VELO_NORMAL : VELO_OFF);
+            velo_set_lo(s, 1u);
+            velo_set_hi(s, 127u);
+        }
+#endif
         for (s = 0; s < 5u; s++) {
             printf("    {");
             for (k = 0; k < 3u; k++) {
@@ -150,13 +164,14 @@ int main(void)
                 }
             CHK(ok && velo_map_r(VELO_NORMAL, 1, 40u, 100u) == 40u && velo_map_r(VELO_NORMAL, 127, 40u, 100u) == 100u &&
                 velo_map_r(VELO_S, 64, 1u, 127u) > 50u && velo_map_r(VELO_S, 64, 1u, 127u) < 78u,
-                "MIN 40 MAX 100: LINEAR SOFT HARD S inside 40..100 from 1 to 127, never falling; OFF 100; S's middle near 64");
+                "MIN 40 MAX 100: every curve (EXTRA SOFT / HARD too) inside 40..100 from 1 to 127, never falling; OFF 100; S's middle near 64");
             velo_set_lo(2, 90u);
             velo_set_hi(2, 70u);
             CHK(velo_apply(ENGI_POLYMOD, 1) == 70u && velo_apply(ENGI_POLYMOD, 127) == 70u, "MIN over MAX: MAX (no inverted range)");
             yei_vlo[2] = yei_vhi[2] = 0;
         }
-        CHK(velo_apply(ENGI_FM6, 33) == 33u && velo_apply(ENGI_DRUM, 33) == 33u, "the other engines: untouched");
+        CHK(velo_apply(9u, 33) == 33u && velo_apply(11u, 33) == 33u, "the other engines: untouched");   /* (not
+                                                         * ENGI_FM6: J-DX7's, a synth with its curve) */
     }
 #endif
     for (s = 0; s < 5u; s++) {                          /* (0.3: LINEAR 1..127 = 0.2's NORMAL, 0.1.1's sound; the */
@@ -191,6 +206,8 @@ int main(void)
                 "%-6s OFF: one level at any velocity (= NORMAL at 127, %d); NORMAL 32 -> %d", SYN_N[s], (int)hi.peak,
                 (int)lo.peak);
         }
+        CHK(c[VELO_XSOFT].peak > c[VELO_SOFT].peak && c[VELO_HARD].peak > c[VELO_XHARD].peak, "%-6s vel 64 (0.4): "
+            "EXTRA SOFT %6d > SOFT, HARD > EXTRA HARD %6d", SYN_N[s], (int)c[VELO_XSOFT].peak, (int)c[VELO_XHARD].peak);
         CHK(c[VELO_SOFT].peak > c[VELO_NORMAL].peak && c[VELO_NORMAL].peak > c[VELO_HARD].peak &&
             c[VELO_OFF].peak >= c[VELO_SOFT].peak, "%-6s vel 64: OFF %6d >= SOFT %6d > NORMAL %6d > HARD %6d", SYN_N[s],
             (int)c[VELO_OFF].peak, (int)c[VELO_SOFT].peak, (int)c[VELO_NORMAL].peak, (int)c[VELO_HARD].peak);
@@ -234,8 +251,12 @@ int main(void)
 #define ENGI_LADDER 14u
 #define ENGI_POLYMOD 15u
 #define ENGI_DUAL 16u
+#define ENGI_TONE 17u
+#define ENGI_JU8 18u                                    /* (J-8: synth 8 of yei_velo.h) */
+#define ENGI_OBX 19u                                    /* (J-OBX) */
+#define ENGI_PHASE 3u                                   /* (2 in the firmware; FM6 here) */
 #define ENGI_DIGITAL 1u                                 /* (the retired DIGITAL's favourites migrate to FM6's) */
-#define ENGI_FM6 2u
+#define ENGI_FM6 12u                                    /* (as eng_fm6.c: row VELO_ROW2) */
 #define FM4_NPRESETS 8u
 static const uint8_t FM4_TO_FM6[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 static uint8_t fx_lowcut;
@@ -296,7 +317,7 @@ int main(void)
         CHK(!memcmp(&r, &q, sizeof r), "import -> export: the same record, byte for byte");
     }
     q.favorites.factory[VELO_ROW][VELO_AT] = 9;         /* unknown: the default */
-    q.favorites.factory[VELO_ROW][0] = 0x21;            /* DIGITAL's favourites (retired): cleared as before */
+    q.favorites.factory[VELO_ROW][0] = 0xFF;            /* DIGITAL's favourites (retired): cleared as before */
     assert(settings_import(&q, sizeof q) == 1);
     CHK(velo_get(0) == VELO_OFF && velo_get(1) == VELO_NORMAL && velo_get(2) == VELO_HARD && velo_get(3) == VELO_S, "an unknown byte reads as the synth's default, the others kept");
     CHK(!favorites.factory[VELO_ROW][0] || !FAV_NENG, "DIGITAL's own favourites byte still cleared (FM4 off)");

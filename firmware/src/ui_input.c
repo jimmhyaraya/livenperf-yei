@@ -456,6 +456,12 @@ static void smk_leds(const uint8_t *nl, const uint8_t *nb, const uint8_t *nm, co
 
 #if FELUCCA_JUNO && (BOARD_SMK37 || defined(JR_HOST))
 static int jr_track(void);                              /* (jr106.c: the selected track plays a Yei synth) */
+static void jr_fx_page(void);                           /* (jr106.c, Yei 0.4: the panel's FX page) */
+static uint8_t jr_plv;                                  /* (jr106.c, Yei 0.4: PARA's list shown; 0.5 its LED) */
+static int ypn_seq_lit(uint32_t w);                     /* (yei_panels_common.h, 0.5: a SEQ / SEQ PLAY switch on) */
+#define ML_OCT_FREE() jr_track()                        /* (0.5, QA M-1: MIDI LEARN on a Yei panel leaves OCT- / OCT+ */
+#else                                                   /* the octave's; GLOBE ends it) */
+#define ML_OCT_FREE() 0
 #endif
 static void ui_leds(void)
 {
@@ -479,6 +485,12 @@ static void ui_leds(void)
         k = 1u;                                         /* (no note held: steady; playing: the beat, as ever) */
     if (jr_track())                                     /* .. NOTE REPEAT is HOLD (jr106.c jr_hold_btn): lit while on */
         led_put(nl, panel.btn[B_LFO], TSEL->p[P_AHOLD] != 0);
+    if (jr_track())                                     /* (0.5, JJ) PARA: lit while its list shows */
+        led_put(nl, panel.btn[B_EDIT], jr_plv != 0);
+    if (jr_track())                                     /* (0.5, QA M-1) GLOBE: lit while MIDI LEARN is on */
+        led_put(nl, panel.btn[B_GLO], ui.ml.on != 0);
+    if (jr_track())                                     /* (0.5, JJ) SEQ: lit while its switch is on ((0.6) not SEQ PLAY, */
+        led_put(nl, panel.btn[B_SEQ], ypn_seq_lit(0));  /* which steps the synths: its old switch may be pad 3's) */
 #endif
     if (k != 2u && (!ui.layer || layer_btn() != B_ARP))
         led_put(nl, panel.btn[B_ARP], FAM_BTN[fam] == B_ARP ? !k : (int)k);   /* (on ARP's page: dark flashes) */
@@ -1449,9 +1461,15 @@ static int page_tap(uint32_t b)
     for (f = FAM_HOME + 1u; f < FAM_COUNT; f++)        /* (GLO SEQ SAVE ..: HOME is ui_input's, home_tap) */
         if (FAM_BTN[f] == b && b != B_HOME) {
 #if FELUCCA_JUNO && (BOARD_SMK37 || defined(JR_HOST))
-            if (jr_track() && (f == FAM_ENV || f == FAM_LFO || f == FAM_EDIT)) {   /* Jr-106: the envelope, the LFO and */
-                go_home();                              /* the sound are on its knobs, faders and pads */
-                ui_message(YEI ? "ON THE PANEL" : "ON THE Jr-106 PANEL");
+            if (jr_track() && (f == FAM_ENV || f == FAM_LFO || f == FAM_EDIT ||
+                               (YEI && f != FAM_ARP))) {   /* Jr-106: the envelope, the LFO and the sound are on */
+                go_home();                              /* its knobs, faders and pads. Yei 0.4 (QA UI-01..03): only */
+                if (YEI && f == FAM_FX) {               /* synths: of Felucca's pages only ARP's; FX the panel's FX */
+                    jr_fx_page();                       /* page; GLOBE (SONG), SCALE, BT (SLOT: another way to write */
+                    ui_message("FX PAGE");              /* the USER slots) the panel's screen */
+                } else {
+                    ui_message(YEI ? "ON THE PANEL" : "ON THE Jr-106 PANEL");
+                }
                 return 0;
             }
 #endif
@@ -1477,10 +1495,17 @@ static void sample_notice(void)
         if (snd_said[k] == code)
             continue;
         snd_said[k] = (uint8_t)code;
-        if (ui.msg_t)
-            str_cpy(ui.msg2, MSG_NO_SAMPLE, sizeof ui.msg2);
-        else
-            ui_message(MSG_NO_SAMPLE);
+        {
+#if FELUCCA_JUNO
+            const char *msg = MSG_NO_SAMPLE;
+#else
+            const char *msg = MSG_NO_SAMPLE;
+#endif
+            if (ui.msg_t)
+                str_cpy(ui.msg2, msg, sizeof ui.msg2);
+            else
+                ui_message(msg);
+        }
         return;
     }
 }
@@ -1606,14 +1631,14 @@ static void ui_input(void)
                      ((pressed >> SMK_BTN_LEFT) & 1u) && smk_btn_free(SMK_BTN_LEFT) ? -1 : 0;
     if (pressed & 1u << SMK_BTN_FADER_BANK) {           /* SMK-37 Pro FADER BANK: what the four faders set */
 #if FELUCCA_JUNO
-        static const char *const FB[2] = {"ENV  A D S R", "FX"};   /* Yei: ENV <-> FX (VOLUME REV DLY DRIVE) */
-        smk_fbank ^= 1u;                                /* (main.c smk_faders, jr106.c jr_fader / jr_ffx) */
+        smk_fbank ^= 1u;                                /* Yei: ENV <-> FX (main.c smk_faders, jr106.c jr_ffx) */
+        jr_fbank_say();
 #else
         static const char *const FB[4] = {"A  LEVEL", "B  PAN", "C  REV", "D  DLY"};
         smk_fbank = (uint8_t)((smk_fbank + 1u) % 4u);
+        ui_say("FADER BANK ", FB[smk_fbank]);
 #endif
         smk_fbank_new = 1;
-        ui_say("FADER BANK ", FB[smk_fbank]);
     }
 #endif
     fm6_poll();                                         /* FM6: PTCH turned -> its patch */
@@ -1664,7 +1689,7 @@ static void ui_input(void)
     if (((pressed >> panel.btn[B_REC]) & 1u) && ui.ly == LAYER_REC)
         ui.rec_t0 |= 2u;                                /* (REC is its layer's button now: its tap is layer_tap's) */
     layer_oct_open(pressed);                            /* (OCT± with a SET layer's button down: it opens now) */
-    oct = oct_taps(pressed, ui.menu || ui.confirm || act_cols() || name_on() || layer_set_open() || ui.ml.on);
+    oct = oct_taps(pressed, ui.menu || ui.confirm || act_cols() || name_on() || layer_set_open() || (ui.ml.on && !ML_OCT_FREE()));
     oct = layer_oct(pressed, oct);                      /* (a SET layer's OCT-: put back) */
     layer_masks();                                      /* seq.c: keys pressed with a layer's button are its own */
 #if JR106
@@ -1736,6 +1761,8 @@ static void ui_input(void)
         } else {
             ui.menu = 1;                                /* (at the tab and row it was left at) */
 #if YEI
+            if (MI_TAB[ui.menu_sel % MI_COUNT] >= MTAB_COUNT)   /* (0.4: a row no tab shows: CONTROL's first) */
+                ui.menu_sel = (uint8_t)mtab_first(0);
             if (velo_syn(TSEL->eng_req) < VELO_NSYN)    /* (VELO SYNTH: the synth playing) */
                 velo_pick = (uint8_t)velo_syn(TSEL->eng_req);
 #endif
@@ -1873,7 +1900,7 @@ static void ui_input(void)
         case B_OCTDN:
         case B_OCTUP: {
             uint32_t both = (1u << panel.btn[B_OCTDN]) | (1u << panel.btn[B_OCTUP]);
-            if (act_cols() || layer_set_open() || ui.ml.on)   /* action pages: enter / back (below); SET layers: OCT-; */
+            if (act_cols() || layer_set_open() || (ui.ml.on && !ML_OCT_FREE()))   /* action pages: enter / back; SET: OCT-; */
                 break;                                  /* MIDI LEARN: clear / done (below) */
             if ((fm1_in.buttons & both) == both)
                 song.octave = 0;
@@ -1899,7 +1926,7 @@ static void ui_input(void)
             ui.act = 0;
         else
             go_home();
-    } else if (ui.ml.on && oct) {                          /* MIDI LEARN: OCT- clears the picked CC, OCT+ done */
+    } else if (ui.ml.on && oct && !ML_OCT_FREE()) {        /* MIDI LEARN: OCT- clears the picked CC, OCT+ done */
         ml_oct(oct);
     }
     song.grid = (uint8_t)keys_mode();                 /* (seq.c: the keys are the grid's) */
@@ -1932,7 +1959,9 @@ static void ui_input(void)
                                                          * TYPE there, it must not load a patch) */
 #if JR106
         if (jr_track())                                 /* Jr-106: on a Yei synth's track PRESETS steps the Yei */
-            jr_patch_step(s);                           /* presets only (their order: yei_order_at) */
+            (void)(YEI || (jr_patch_step(s), 0));       /* presets only (their order: yei_order_at). Yei 0.4 (QA
+                                                         * UI-04): nothing; < > step the presets, K4 off the panel's
+                                                         * screen (ARP's page) lost an edit unasked */
         else
 #endif
             presets_turn(s);

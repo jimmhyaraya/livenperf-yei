@@ -60,7 +60,7 @@ await viaDirect(async (d) => {
   for (const [p, e, n] of SEED) ok((await d.put(p, rec(e, n))) === 0, `seed: YEI_PUT ${p} "${n}" (engine ${e})`);
   ok((await d.put(257, rec(13, "WRONG"))) === 1, "seed: a J-106 sound refused on a J-MONO preset (rc 1: the real ys_fits)");
   const inf = await d.info();
-  ok(inf.presets === 576 && inf.edited === 4 && !inf.custom, `mock: YEI_INFO presets ${inf.presets}, edited ${inf.edited}, natural order`);
+  ok(inf.presets === 1024 && inf.edited === 4 && !inf.custom, `mock: YEI_INFO presets ${inf.presets}, edited ${inf.edited}, natural order (0.6: T, 0.5's J-TAPE, empty but kept)`);
 });
 
 const browser = await pw.chromium.launch({ executablePath: chrome, headless: true });
@@ -103,18 +103,18 @@ try {
 
   /* the list */
   let r = await rows();
-  ok(r.length === 256 + 4 * 24 + 32, `list: every preset (${r.length}: A-D 256, M P O E 24 each, U 32)`);
+  ok(r.length === 256 + 7 * 24 + 64 + 48 + 64 + 32, `list: every preset (${r.length}: A-D 256, M P O E Z H R 24 each, J 64, X 48, Q 64, U 32)`);
   ok(r[0].lbl === "J-106 1" && r[63].lbl === "J-106 64" && r[64].lbl === "J-106 65" && r[255].lbl === "J-106 256" &&
-     r[256].lbl === "J-MINI 1" && r[256 + 48].lbl === "J-FISA 1" && r[r.length - 1].lbl === "USER 32" && r[r.length - 32].lbl === "USER 1",
-     "list (Yei 0.3): each synth numbered 1..N in a row (J-106 1..256), USER 1..32, in the natural order");
-  ok(r[1].text === "Brass Swell" && r.find((x) => x.lbl === "J-MINI 2").text === "MINI LEAD" && r.find((x) => x.lbl === "J-FISA 1").text === "GARAGE ORG",
+     r[256].lbl === "J-MINI 1" && r[256 + 48].lbl === "J-FISA 1" && r[r.length - 1].lbl === "J-FAV 32" && r[r.length - 32].lbl === "J-FAV 1",
+     "list (Yei 0.3): each synth numbered 1..N in a row (J-106 1..256), J-FAV 1..32 (0.6: USER before), in the natural order");
+  ok(r[1].text === "Brass Swell" && r.find((x) => x.lbl === "J-MINI 2").text === "Mini Lead" && r.find((x) => x.lbl === "J-FISA 1").text === "Garage Org",
      "list: factory names from the firmware (names.js)");
   ok(r.filter((x) => x.edited).map((x) => x.lbl).join() === "J-106 1,J-MINI 1,J-FISA 3,J-C80 1" && /MY BRASS.*EDITED.*factory: Brass/.test(r[0].text),
      "list: the 4 edited presets tagged EDITED with their stored names (YEI_LIST)");
 
   /* reorder: drag J-MINI 1 onto the top, J-C80 1 "Top", J-106 1 one down; write; read back */
   await page.fill("#filter", "j-mini 2");                     // (the filter: synth and number)
-  ok((await page.$$eval("#list li:not(.hidden)", (l) => l.map((li) => li.dataset.p))).join() === "257,275,276,277,278,279",
+  ok((await page.$$eval("#list li:not(.hidden)", (l) => l.map((li) => li.dataset.p))).join() === "257,276,277,278,279,259",   // (0.3.1: J-MINI 24 = INIT, key 259)
      "filter: \"j-mini 2\" shows J-MINI 2 and 20..24");
   await page.fill("#filter", "my b");                         // (J-106 1 "MY BRASS" and J-MINI 1 "MY BASS" alone on screen)
   ok((await page.$$eval("#list li:not(.hidden)", (l) => l.map((li) => li.dataset.p))).join() === "0,256",
@@ -145,14 +145,14 @@ try {
   await confirmDlg();
   await waitStatus(/J-FISA 3 is factory again/);
   r = await rows();
-  ok(!r.find((x) => x.p === 386).edited && r.find((x) => x.p === 386).text === "SURF ORGAN" && r.filter((x) => x.edited).length === 3 &&
-     r.map((x) => x.p).join() === want.join(), "reset one: J-FISA 3 factory (SURF ORGAN), 3 edited left, the order kept");
+  ok(!r.find((x) => x.p === 386).edited && r.find((x) => x.p === 386).text === "Surf Organ" && r.filter((x) => x.edited).length === 3 &&
+     r.map((x) => x.p).join() === want.join(), "reset one: J-FISA 3 factory (Surf Organ), 3 edited left, the order kept");
   const before = await snapshot();
 
   /* backup */
   const [dl] = await Promise.all([page.waitForEvent("download"), page.click("#backup")]);
   const bk = JSON.parse(readFileSync(await dl.path(), "utf8"));
-  ok(bk.format === "livenperf-yei-backup" && bk.edited.length === 3 && bk.customOrder && bk.order.length === 576 &&
+  ok(bk.format === "livenperf-yei-backup" && bk.edited.length === 3 && bk.customOrder && bk.order.length === 1024 &&
      /^yei-backup-\d{8}-\d{4}\.json$/.test(dl.suggestedFilename()), `backup: one JSON file (${dl.suggestedFilename()}): 3 presets + the custom order`);
 
   /* reset all (confirm dialog: cancel first, then OK) */
@@ -197,6 +197,21 @@ try {
   await page.setInputFiles("#restoreFile", bad);
   await waitStatus(/not a Yei Edition backup/);
   ok(true, "restore: a file that is not a backup refused before anything is written");
+
+  /* 0.6: the key space's last number, 1023, is J-DX7's 64th preset: with a user's version there the page still connects */
+  const last = await viaDirect(async (d) => {
+    const blank = (await d.get(575)).rec, rec = [12, ..."LAST DX7"].map((c) => (typeof c === "string" ? c.charCodeAt(0) : c));
+    const rc = await d.put(1023, [...rec, 0, ...blank.slice(2)]);
+    return { rc, used: (await d.get(1023)).used, hole: (await d.get(575)).used };
+  });
+  ok(last.rc === 0 && last.used && !last.hole, "1023 saved: J-DX7 64 holds a user's version (J-FAV's 575 never one)");
+  await page.reload();
+  await page.waitForFunction(() => document.getElementById("inSel").options.length > 1);
+  await page.click("#connect");
+  await waitStatus(/Connected|failed|cannot/);
+  r = await rows();
+  ok(/Connected: 4 edited/.test(await statusText()) && r.find((x) => x.p === 1023)?.text.startsWith("LAST DX7"),
+     `connect with 1023 saved: ${await statusText()}`);
 } catch (e) {
   ok(false, "exception: " + (e.stack || e.message));
   console.log("status:", await statusText().catch(() => "?"));

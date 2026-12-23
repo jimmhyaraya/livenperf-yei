@@ -1,208 +1,126 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2026 Jimmhy Araya */
-/* LADDER (LIVEnPERF 1.1, Jim 2026-12-11: the classic engines; the first one, a prototype to measure the CPU): the
- * classic American monophonic synthesizer's sound. Three band-limited oscillators (the third an octave below), a mixer
- * that saturates (DRV), and a 4-pole (24 dB) transistor ladder low-pass: four one-pole stages, the output fed back
- * (EMPH) through a saturating input stage, so a high EMPH loses some low end and sings (self-oscillates near the top)
- * instead of clipping. The filter's envelope is the track's ENV > FLT, its key tracking fixed (as ANALOG's KTR 64).
- *   WAVE  oscillator 1: SAW, TRI, SQR, PLS (PLS: the track's SHP moves its width)
- *   WAV2  oscillators 2 and 3: the wave (bits 0-1) and, in the bits above (1.4.1, Jim 2026-12-14), oscillator 2's
- *         interval: 0, +7, +12, -12, +19, +24 semitones ("SAW+7" .. "PLS+24"; 0..3 as before)
- *   DTN   oscillator 2 above 1, in cents (3 a little below its octave down, by half of it)
- *   OSC2  oscillator 2's level; OSC3 oscillator 3's (an octave down)
- *   CUT   the ladder's cutoff; EMPH its resonance (emphasis); DRV the mixer's drive
- * Fixed point as ANALOG: Q15 signals, the stages' coefficient Q16 (1 - its pole, from SVF_G's tan, once a block).
- *
- * Yei Edition (LIVEnPERF Yei Edition, 2026-12-18): ported from LIVEnPERF (branch v20-sounds, firmware/src/eng_ladder.c)
- * to Felucca's engine_t: J-MINI's voice, engine 14 (core.h ENGI_LADDER). The DSP is LIVEnPERF's, unchanged. What
- * LIVEnPERF's host gave it and this one does not: its engine_t's fil_page / color / macro (none here; macro is .knob),
- * UNISON's spread of all three oscillators (voice.c: engines.c yei_uni_spread), the presets' extra parameters
- * (preset_t.x: LADDER_X, set by engines.c yei_preset_x) with their level trims (LIVEnPERF's preset_trim.h folded into
- * P_LEVEL) and its glide times (LIVEnPERF's RATE glide takes GLIDE's time for an octave, Felucca's 0.19 of it: the
- * values here are LIVEnPERF's + 23, the same time). Added for the J-MINI panel: P_ED_FX (unused by Felucca's other
- * engines) is the pulse width, PW (0 = the square, as before; +-63 narrower either way), on PLS. Presets 12..23 are
- * Yei Edition's. */
-static const char *const N_LADDER_WAVE[] = {"SAW", "TRI", "SQR", "PLS"};
-static const char *const N_LADDER_WAV2[] = {"SAW", "TRI", "SQR", "PLS", "SAW+7", "TRI+7", "SQR+7", "PLS+7",
-                                            "SAW+12", "TRI+12", "SQR+12", "PLS+12", "SAW-12", "TRI-12", "SQR-12", "PLS-12",
-                                            "SAW+19", "TRI+19", "SQR+19", "PLS+19", "SAW+24", "TRI+24", "SQR+24", "PLS+24"};
-static const int8_t LADDER_IV[6] = {0, 7, 12, -12, 19, 24};   /* oscillator 2's interval, semitones (WAV2 >> 2) */
-
-/* Yei 0.2: the CUT knob glides, per voice (q8 in an engine state slot, YEI_CGL a block: a CC jumping the whole range
- * takes ~90 ms). Stepped, a CC's jump of the cutoff at a high resonance rang the filter, a click (J-C80 BRI 20 -> 110
- * at RES 120: 3.4x the sound's own steepest step; tests/yei_click_test.c); a knob (jr106.c jr_glide: 0.22 step a block)
- * never reaches the limit. A fresh note starts at the knob. J-106 has its own (eng_juno.c JUNO_CGL, the 106's) */
-#define YEI_CGL 256
-static inline int32_t yei_cut_glide(int32_t *st, int32_t knob)
-{
-    int32_t c = *st + clamp((knob << 8) - *st, -YEI_CGL, YEI_CGL);
-    *st = c;
-    return c;
-}
-
-static void ladder_note_on(track_t *t, voice_t *v)
-{
-    if (!v->env && !v->env_out)
-        v->ph[0] = 0;                                 /* a fresh note: from phase 0 */
-    v->ph[1] = v->ph[0] + 0x15555555u;
-    v->ph[2] = v->ph[0] + 0x2AAAAAAAu;
-    /* the four stages, the fed back output: from 0 on a fresh note only (Yei 0.2: zeroed under a sounding voice, a
-     * MONO retrigger or a steal in place, they clicked, tests/yei_click_test.c; voice.c keeps the phases there) */
-    if (!v->env && !v->env_out) {
-        v->s[0] = v->s[1] = v->s[2] = v->s[3] = v->s[4] = 0;
-        v->s[5] = t->p[P_E5] << 8;                    /* (yei_cut_glide: from the knob) */
-    }
-}
-
-/* (Yei Edition) the pulse's shape: the track's SHP, moved by PW (P_ED_FX) when it is set (then kept inside the range) */
-static inline int32_t ladder_shape(const track_t *t, const vmod_t *m)
-{
-    return t->p[P_ED_FX] ? clamp(m->shape + (t->p[P_ED_FX] << 8), 1 << 8, 127 << 8) : m->shape;
-}
-
-static inline int32_t ladder_osc(uint32_t w, uint32_t ph, uint32_t inc, uint32_t pw)
-{
-    switch (w) {
-    case 1:
-        return osc_tri(ph);
-    case 2:
-        return osc_pulse(ph, inc, 0x80000000u);
-    case 3:
-        return osc_pulse(ph, inc, pw);
-    default:
-        return osc_saw(ph, inc);
-    }
-}
-
-static void ladder_render(track_t *t, voice_t *v, int32_t *out, uint32_t n, const vmod_t *m)
-{
-    const int16_t *p = t->p;
-    uint32_t w1 = (uint32_t)p[P_E0] & 3u, w2 = (uint32_t)p[P_E1] & 3u, i;
-    int32_t det = p[P_E2], l2 = p[P_E3] * 258, l3 = p[P_E4] * 258;            /* levels Q15 */
-    int32_t cut = yei_cut_glide(&v->s[5], p[P_E5]) + m->cutoff + ((64 * (v->pitch16 - 60 * 16)) >> 4);
-    int32_t k = p[P_E6] * 15900 / 127;                                        /* EMPH: 0 .. 3.88, Q12 */
-    int32_t drv = 4096 + p[P_E7] * 160;                                       /* DRV: 1x .. ~6x, Q12 */
-    int32_t comp = 4096 + (k >> 2);                                           /* a quarter of the low end back */
-    int32_t d16 = det * 16 / 100, rem = det * 16 - d16 * 100, g, gk, ci;
-    uint32_t inc1 = m->inc, inc2, inc3;
-    uint32_t pw = 0x80000000u + (uint32_t)((ladder_shape(t, m) - (64 << 8)) << 15);
-    uint32_t ph0 = v->ph[0], ph1 = v->ph[1], ph2 = v->ph[2];                 /* state in locals: out[] may alias v->s[] */
-    int32_t s1 = v->s[0], s2 = v->s[1], s3 = v->s[2], s4 = v->s[3], y4 = v->s[4];
-    inc2 = pitch_inc((uint32_t)clamp(m->pitch16 + d16 + LADDER_IV[((uint32_t)p[P_E1] >> 2) % 6u] * 16, 0, 2047));
-    inc2 += (uint32_t)((int32_t)(inc2 >> 12) * (rem * 2367 / 16000));
-    inc3 = pitch_inc((uint32_t)clamp(m->pitch16 - 192 - (d16 >> 1), 0, 2047));
-    if (m->fine) {
-        inc2 += (uint32_t)((int32_t)(inc2 >> 12) * m->fine);
-        inc3 += (uint32_t)((int32_t)(inc3 >> 12) * m->fine);
-    }
-    if (!det && p[P_E1] < 4)
-        inc2 = inc1;
-    cut = clamp(cut, 0, 127 << 8);
-    ci = cut >> 8;
-    g = SVF_G[ci];
-    if (ci < 127)
-        g += ((SVF_G[ci + 1] - g) * (cut & 255)) >> 8;
-    gk = (int32_t)(((uint32_t)g << 16) / (uint32_t)(4096 + g));               /* g / (1 + g), Q16 */
-    for (i = 0; i < n; i++) {
-        int32_t s = ladder_osc(w1, ph0, inc1, pw) >> 1, x, vv;
-        if (l2)
-            s += mulq15(ladder_osc(w2, ph1, inc2, pw), l2) >> 1;
-        if (l3)
-            s += mulq15(ladder_osc(w2, ph2, inc3, pw), l3) >> 1;
-        ph0 += inc1;
-        ph1 += inc2;
-        ph2 += inc3;
-        s = softclip((s * drv) >> 12);                                       /* the mixer, driven */
-        x = softclip(((s * comp) >> 12) - ((k * y4) >> 12));                 /* the input stage: EMPH fed back */
-        vv = mulq16(x - s1, (uint32_t)gk);                                    /* four one-pole stages (TPT) */
-        x = vv + s1;
-        s1 = x + vv;
-        vv = mulq16(x - s2, (uint32_t)gk);
-        x = vv + s2;
-        s2 = x + vv;
-        vv = mulq16(x - s3, (uint32_t)gk);
-        x = vv + s3;
-        s3 = x + vv;
-        vv = mulq16(x - s4, (uint32_t)gk);
-        y4 = vv + s4;
-        s4 = y4 + vv;
-        out[i] += mulq15(mulq15(y4, amp_at(m, i)), VOICE_FS) << 1;
-    }
-    v->ph[0] = ph0;
-    v->ph[1] = ph1;
-    v->ph[2] = ph2;
-    v->s[0] = s1;
-    v->s[1] = s2;
-    v->s[2] = s3;
-    v->s[3] = s4;
-    v->s[4] = y4;
-}
+/* LADDER (J-MINI, engine 14: core.h ENGI_LADDER): the classic American monophonic synthesizer's sound. The engine is
+ * shared with LIVEnPERF: shared/engines/je_mini.c (its description there). Here: where its values are, the pages, the
+ * knobs, the factory sounds.
+ *   WAVE  oscillator 1: SAW TRI SQR PLS       WAV2  oscillator 2's wave + 4 x its interval (LADDER_IV)
+ *   DTN   oscillator 2 above 1, cents         OSC2 OSC3  their levels
+ *   CUT EMPH DRV  the ladder's cutoff, its resonance, the mixer's drive
+ *   P_ED_FX  PW, the pulse's width: 0 the square, 38 28.6 %, 63 14.3 %
+ *   MINI_LAW 0: a sound saved before 0.6.4, which plays as it did (ladder_render); 1: by the service manual (the factory
+ *            sounds and what is saved from them)
+ *   MINI_FATK FDEC FSUS  the filter's own contour (0 0 127: the volume's ADSR, on a sound without the mark)
+ *   MINI_TRK the filter's keyboard tracking: 0 as before 0.6.4 (21 %), 1 none, 2 1/3, 3 2/3, 4 full
+ *   MINI_O3  oscillator 3: 0 as before 0.6.4 (2's wave, an octave down), else 1 + its wave + 4 x its interval (MINI_IV3) */
+#define MINI_WAV1 P_E0
+#define MINI_WAV2 P_E1
+#define MINI_DTN P_E2
+#define MINI_OSC2 P_E3
+#define MINI_OSC3 P_E4
+#define MINI_CUT P_E5
+#define MINI_EMPH P_E6
+#define MINI_DRV P_E7
+#define MINI_PW P_ED_FX
+#define MINI_FATK P_FM1_ATK      /* (the retired DIGITAL's operator values: every store keeps them) */
+#define MINI_FDEC P_FM1_DEC
+#define MINI_FSUS P_FM1_SUS
+#define MINI_LAW P_FM2_ATK
+#define MINI_TRK P_FM2_DEC
+#define MINI_O3 P_FM2_REL
+#include JE_SRC(je_mini.c)
 
 static const preset_t LADDER_PRESETS[] = {
-    /* name, {WAVE, WAV2, DTN, OSC2, OSC3, CUT, EMPH, DRV}, {A D S R}, fenv, mono (LIVEnPERF's 0..11, as they were;
-     * their glide and transpose: LADDER_X). Yei Edition: J-MINI is a mono synth, every preset mono (LEGATO; the stabs
-     * and the bell plain MONO, LADDER_X; the eight that were POLY have their LEVEL trims measured again, mono, as
-     * tests/yei_engines_test.c LEVELS=1 gives them); LIVEnPERF had FAT BRASS, INIT, SWEEP PAD, FAT STAB in POLY */
-    {"MINI BASS", {0, 0, 6, 100, 90, 40, 50, 40}, {0, 64, 70, 20}, 50, 1, FX(0, 0, 0, 4)},                 /* M11 */
-    {"MINI LEAD", {0, 2, 8, 110, 0, 62, 70, 50}, {2, 70, 110, 30}, 40, 1, FX(0, 0, 26, 20)},
-    {"FAT BRASS", {0, 0, 12, 127, 60, 46, 30, 30}, {14, 80, 100, 34}, 44, 1, FX(0, 20, 14, 26)},
-    {"INIT", {0, 0, 8, 100, 0, 70, 30, 20}, {0, 64, 127, 16}, 0, 1, FX(0, 0, 0, 0)},
-    /* (LIVEnPERF after 1.2.3, Jim 2026-12-13: more factory sounds; after INIT, so the stored numbers stay) */
-    {"PEDAL BASS", {0, 2, 0, 100, 80, 30, 20, 30}, {0, 90, 90, 30}, 30, 1, FX(0, 0, 0, 4)},
-    {"RUBBER BAS", {2, 2, 4, 90, 0, 50, 40, 30}, {0, 50, 40, 16}, 60, 1, FX(0, 0, 0, 4)},
-    {"BOUNCE BAS", {2, 0, 5, 100, 60, 44, 60, 40}, {0, 50, 50, 12}, 60, 1, FX(0, 0, 0, 4)},
-    {"PROG LEAD", {0, 0, 10, 120, 0, 70, 60, 60}, {4, 80, 110, 40}, 30, 1, FX(0, 0, 30, 24)},
-    {"TRI LEAD", {1, 1, 3, 100, 0, 80, 40, 10}, {6, 80, 110, 40}, 10, 1, FX(0, 0, 26, 24)},                 /* M21 */
-    {"SOFT LEAD", {1, 2, 6, 80, 0, 56, 20, 10}, {10, 80, 110, 50}, 20, 1, FX(0, 10, 30, 30)},
-    {"SWEEP PAD", {0, 0, 14, 127, 0, 30, 60, 20}, {80, 100, 110, 90}, 50, 1, FX(0, 20, 20, 56)},
-    {"FAT STAB", {0, 0, 12, 127, 80, 56, 30, 40}, {0, 70, 30, 20}, 60, 1, FX(0, 10, 14, 24)},
+    /* name, {WAVE, WAV2, DTN, OSC2, OSC3, CUT, EMPH, DRV}, {A D S R}, CONTOUR, mono; the rest: LADDER_X. The basses and
+     * leads are mono (LEGATO), the brass, pads, stabs, the bell and INIT POLY, as in LIVEnPERF (Yei 0.1 to 0.6.1 had all
+     * of them mono; JJ, 0.6.2: back). 0.6.4: tuned again for the filter's own contour and the original's levels: the
+     * basses close while the note holds, the brass opens after the volume */
+    {"Mini Bass", {0, 0, 6, 100, 100, 61, 32, 28}, {0, 80, 104, 24}, 22, 1, FX(0, 0, 0, 4)},                /* M11 */
+    {"Mini Lead", {0, 2, 8, 110, 0, 84, 54, 34}, {2, 70, 110, 30}, 11, 1, FX(0, 0, 26, 20)},
+    {"Fat Brass", {0, 0, 12, 127, 60, 59, 24, 14}, {14, 80, 100, 34}, 18, 0, FX(0, 20, 14, 26)},
+    {"Init", {0, 0, 8, 100, 0, 70, 30, 8}, {0, 64, 127, 16}, 0, 0, FX(0, 0, 0, 0)},
+    {"Pedal Bass", {0, 2, 0, 100, 80, 53, 16, 16}, {0, 90, 100, 30}, 11, 1, FX(0, 0, 0, 4)},
+    {"Rubber Bass", {2, 2, 4, 90, 0, 54, 40, 16}, {0, 72, 90, 20}, 27, 1, FX(0, 0, 0, 4)},
+    {"Bounce Bass", {2, 0, 5, 100, 70, 57, 42, 26}, {0, 70, 84, 16}, 28, 1, FX(0, 0, 0, 4)},
+    {"Prog Lead", {0, 0, 10, 120, 90, 85, 48, 30}, {4, 80, 110, 40}, 10, 1, FX(0, 0, 30, 24)},
+    {"Tri Lead", {1, 1, 3, 100, 0, 75, 34, 4}, {6, 80, 110, 40}, 4, 1, FX(0, 0, 26, 24)},                 /* M21 */
+    {"Soft Lead", {1, 2, 6, 80, 0, 60, 18, 4}, {10, 80, 110, 50}, 8, 1, FX(0, 10, 30, 30)},
+    {"Sweep Pad", {0, 0, 14, 127, 0, 56, 56, 10}, {80, 100, 110, 90}, 18, 0, FX(0, 20, 20, 56)},
+    {"Fat Stab", {0, 0, 12, 127, 80, 55, 28, 18}, {0, 84, 40, 24}, 31, 0, FX(0, 10, 14, 24)},
     /* (Yei Edition: J-MINI's group M, banks 2 and 3; WAV2 = osc 2's wave + 4 x its interval, LADDER_IV) */
-    {"FUNK BASS", {2, 2, 4, 100, 0, 50, 60, 40}, {0, 50, 30, 14}, 60, 1, FX(0, 0, 0, 4)},
-    {"SUB BASS", {1, 13, 0, 90, 100, 40, 10, 10}, {0, 80, 110, 20}, 10, 1, FX(0, 0, 0, 2)},
-    {"ACID LADR", {0, 0, 0, 100, 0, 42, 100, 60}, {0, 50, 20, 12}, 63, 1, FX(0, 0, 20, 6)},
-    {"LUCKY LEAD", {2, 0, 10, 110, 0, 72, 40, 40}, {2, 80, 120, 40}, 20, 1, FX(0, 0, 30, 30)},
-    {"FIFTH LEAD", {0, 4, 0, 100, 0, 70, 50, 40}, {2, 80, 110, 30}, 30, 1, FX(0, 0, 26, 22)},                /* M31 */
-    {"OCTAVE LD", {0, 8, 6, 90, 0, 75, 40, 30}, {2, 80, 110, 34}, 30, 1, FX(0, 0, 26, 22)},
-    {"WHISTLE LD", {1, 1, 0, 0, 0, 60, 110, 0}, {6, 80, 120, 40}, 10, 1, FX(0, 0, 30, 34)},
-    {"SOFT BRASS", {0, 0, 8, 110, 0, 40, 20, 20}, {30, 90, 90, 40}, 40, 1, FX(0, 20, 12, 30)},
-    {"BRASS STAB", {0, 0, 10, 127, 60, 44, 30, 40}, {4, 60, 60, 24}, 50, 1, FX(0, 10, 12, 22)},
-    {"HOLLOW PAD", {1, 9, 8, 100, 0, 50, 30, 10}, {70, 100, 110, 90}, 20, 1, FX(0, 40, 20, 60)},
-    {"TINE BELL", {2, 18, 0, 90, 0, 100, 20, 0}, {0, 70, 0, 70}, 20, 1, FX(0, 20, 24, 44)},
-    {"ZAP BASS", {2, 2, 0, 100, 0, 36, 80, 50}, {0, 50, 20, 10}, 63, 1, FX(0, 0, 0, 4)},
+    {"Funk Bass", {3, 2, 4, 100, 0, 55, 52, 24}, {0, 66, 74, 16}, 34, 1, FX(0, 0, 0, 4)},
+    {"Sub Bass", {1, 13, 0, 90, 100, 51, 6, 6}, {0, 80, 110, 20}, 6, 1, FX(0, 0, 0, 2)},
+    {"Acid Ladder", {0, 0, 0, 100, 0, 51, 100, 30}, {0, 70, 80, 14}, 32, 1, FX(0, 0, 20, 6)},
+    {"Lucky Lead", {2, 0, 10, 110, 0, 86, 36, 24}, {2, 80, 120, 40}, 6, 1, FX(0, 0, 30, 30)},
+    {"Fifth Lead", {0, 4, 0, 100, 0, 91, 44, 24}, {2, 80, 110, 30}, 7, 1, FX(0, 0, 26, 22)},                /* M31 */
+    {"Octave Lead", {0, 8, 6, 90, 0, 95, 34, 20}, {2, 80, 110, 34}, 6, 1, FX(0, 0, 26, 22)},
+    {"Whistle Ld", {1, 1, 0, 0, 0, 44, 118, 0}, {6, 80, 120, 40}, 5, 1, FX(0, 0, 30, 34)},
+    {"Soft Brass", {0, 0, 8, 110, 0, 56, 18, 8}, {36, 90, 90, 40}, 14, 0, FX(0, 20, 12, 30)},
+    {"Brass Stab", {0, 0, 10, 127, 60, 62, 26, 16}, {2, 84, 70, 26}, 21, 0, FX(0, 10, 12, 22)},
+    {"Hollow Pad", {1, 9, 8, 100, 0, 61, 28, 4}, {70, 100, 110, 90}, 6, 0, FX(0, 40, 20, 60)},
+    {"Tine Bell", {2, 18, 0, 90, 0, 83, 18, 0}, {0, 80, 0, 72}, 14, 0, FX(0, 20, 24, 44)},
+    {"Zap Bass", {2, 2, 0, 100, 0, 47, 72, 24}, {0, 50, 20, 10}, 38, 1, FX(0, 0, 0, 4)},
 };
-#define LADDER_GL(g) P_GLIDE + 1, (g) + 23   /* LIVEnPERF's GLIDE g, the same time here (the header above) */
-#define LADDER_LV(trim) P_LEVEL + 1, 104 + (trim)   /* LEVEL's default + the trim, 1/2 dB */
-/* (Yei Edition) the rest of each preset (LIVEnPERF's preset_t.x): (track parameter id + 1, value) pairs, set after the
- * load by engines.c yei_preset_x. The trims of 0..11 are LIVEnPERF's (preset_trim.h); 12..23 measured the same way
- * (tests/yei_engines_test.c LEVELS=1) */
-static const yei_px_t LADDER_X[NELEM(LADDER_PRESETS)] = {
-    {{LADDER_GL(20), P_TRANS + 1, -24, LADDER_LV(10)}},          /* MINI BASS */
-    {{LADDER_GL(36), LADDER_LV(-3)}},                            /* MINI LEAD */
-    {{LADDER_LV(-5)}},                                           /* FAT BRASS (mono: trim measured again) */
-    {{LADDER_LV(-4)}},                                           /* INIT */
-    {{LADDER_GL(10), P_TRANS + 1, -24, LADDER_LV(1)}},           /* PEDAL BASS */
-    {{LADDER_GL(24), P_TRANS + 1, -24, LADDER_LV(18)}},          /* RUBBER BAS */
-    {{P_TRANS + 1, -24, LADDER_LV(14)}},                         /* BOUNCE BAS */
-    {{LADDER_GL(40), LADDER_LV(-5)}},                            /* PROG LEAD */
-    {{LADDER_GL(30), LADDER_LV(2)}},                             /* TRI LEAD */
-    {{LADDER_GL(20), LADDER_LV(2)}},                             /* SOFT LEAD */
-    {{LADDER_LV(-3)}},                                           /* SWEEP PAD */
-    {{P_VOICE + 1, V_MONO, LADDER_LV(5)}},                       /* FAT STAB (MONO: each note again) */
-    {{P_TRANS + 1, -24, LADDER_LV(13)}},                         /* FUNK BASS */
-    {{P_TRANS + 1, -12, LADDER_LV(1)}},                          /* SUB BASS */
-    {{LADDER_GL(30), P_TRANS + 1, -12, LADDER_LV(19)}},           /* ACID LADR */
-    {{LADDER_GL(46), P_LD_PIT + 1, 1, P_LRATE + 1, 88, LADDER_LV(-7)}},   /* LUCKY LEAD */
-    {{LADDER_GL(30), LADDER_LV(-3)}},                            /* FIFTH LEAD */
-    {{LADDER_GL(30), LADDER_LV(-2)}},                            /* OCTAVE LD */
-    {{LADDER_GL(36), P_LD_PIT + 1, 1, P_LRATE + 1, 90, LADDER_LV(7)}},   /* WHISTLE LD */
-    {{LADDER_LV(-4)}},                                           /* SOFT BRASS */
-    {{P_VOICE + 1, V_MONO, LADDER_LV(4)}},                       /* BRASS STAB */
-    {{P_LD_FLT + 1, 6, P_LRATE + 1, 50, LADDER_LV(-6)}},         /* HOLLOW PAD */
-    {{P_VOICE + 1, V_MONO, LADDER_LV(19)}},                      /* TINE BELL */
-    {{P_TRANS + 1, -12, P_ED_PIT + 1, 40, LADDER_LV(19)}},       /* ZAP BASS */
+#define LADDER_LV(trim) (104 + (trim))   /* LEVEL's default + the trim, 1/2 dB (written by tools/yei_levels.py) */
+#define O3(wave, iv) (1 + (wave) + 4 * (iv))   /* oscillator 3: SAW TRI SQR PLS; its interval, MINI_IV3 */
+/* (Yei Edition) the rest of each preset, set after the load by engines.c yei_preset_x -> ladder_preset_x (every other
+ * sound value is at its default). GLIDE: voice.c gl_rate, 24 30 ms an octave, 42 67, 47 84, 52 105, 60 152 */
+typedef struct {
+    uint8_t fa, fd, fs;                /* the filter's contour */
+    uint8_t trk, o3;                   /* MINI_TRK, MINI_O3 */
+    int8_t pw;                         /* PW: 38 28.6 %, 63 14.3 % */
+    uint8_t level;
+    int8_t trans;                      /* RANGE: -24 32', -12 16', 0 8' */
+    uint8_t glide;
+    int8_t ldpit, ldflt;               /* the LFO to the pitch, the filter */
+    uint8_t lrate;
+    int8_t edpit;                      /* the volume's envelope to the pitch */
+} ladder_x_t;
+static const ladder_x_t LADDER_X[NELEM(LADDER_PRESETS)] = {
+    {0, 78, 30, 2, O3(0, 0), 38, LADDER_LV(-21), -24, 24, 0, 0, 60, 0},    /* Mini Bass */
+    {0, 84, 60, 3, O3(0, 0), 38, LADDER_LV(-21), 0, 47, 0, 0, 60, 0},    /* Mini Lead */
+    {56, 90, 80, 2, O3(0, 0), 38, LADDER_LV(-21), 0, 0, 0, 0, 60, 0},    /* Fat Brass */
+    {0, 84, 40, 2, O3(0, 0), 38, LADDER_LV(-21), 0, 0, 0, 0, 60, 0},    /* Init */
+    {0, 90, 30, 2, O3(0, 0), 38, LADDER_LV(-23), -24, 16, 0, 0, 60, 0},    /* Pedal Bass */
+    {0, 74, 20, 2, O3(2, 0), 38, LADDER_LV(-21), -24, 32, 0, 0, 60, 0},    /* Rubber Bass */
+    {0, 68, 20, 2, O3(0, 0), 38, LADDER_LV(-21), -24, 0, 0, 0, 60, 0},    /* Bounce Bass */
+    {0, 88, 60, 3, O3(0, 1), 38, LADDER_LV(-21), 0, 52, 0, 0, 60, 0},    /* Prog Lead */
+    {0, 84, 60, 3, O3(1, 0), 38, LADDER_LV(-21), 0, 42, 0, 0, 60, 0},    /* Tri Lead */
+    {30, 90, 60, 3, O3(1, 0), 38, LADDER_LV(-21), 0, 36, 0, 0, 60, 0},    /* Soft Lead */
+    {108, 114, 30, 2, O3(0, 0), 38, LADDER_LV(-21), 0, 0, 0, 0, 60, 0},    /* Sweep Pad */
+    {0, 80, 20, 2, O3(0, 0), 38, LADDER_LV(-20), 0, 0, 0, 0, 60, 0},    /* Fat Stab */
+    {0, 72, 15, 2, O3(2, 0), 38, LADDER_LV(-20), -24, 0, 0, 0, 60, 0},    /* Funk Bass */
+    {0, 70, 20, 2, O3(1, 0), 38, LADDER_LV(-21), -12, 0, 0, 0, 60, 0},    /* Sub Bass */
+    {0, 68, 10, 2, O3(0, 0), 38, LADDER_LV(-17), -12, 40, 0, 0, 60, 0},    /* Acid Ladder */
+    {0, 84, 60, 3, O3(2, 0), 38, LADDER_LV(-24), 0, 60, 1, 0, 88, 0},    /* Lucky Lead */
+    {0, 84, 50, 3, O3(0, 0), 38, LADDER_LV(-21), 0, 42, 0, 0, 60, 0},    /* Fifth Lead */
+    {0, 84, 50, 3, O3(0, 0), 38, LADDER_LV(-21), 0, 42, 0, 0, 60, 0},    /* Octave Lead */
+    {0, 66, 0, 4, O3(1, 0), 38, LADDER_LV(-20), 0, 49, 1, 0, 90, 0},    /* Whistle Ld */
+    {72, 96, 70, 2, O3(0, 0), 38, LADDER_LV(-21), 0, 0, 0, 0, 60, 0},    /* Soft Brass */
+    {38, 82, 20, 2, O3(0, 0), 38, LADDER_LV(-21), 0, 0, 0, 0, 60, 0},    /* Brass Stab */
+    {98, 110, 40, 2, O3(1, 0), 38, LADDER_LV(-21), 0, 0, 0, 6, 50, 0},    /* Hollow Pad */
+    {0, 84, 0, 3, O3(2, 0), 38, LADDER_LV(-19), 0, 0, 0, 0, 60, 0},    /* Tine Bell */
+    {0, 62, 0, 2, O3(2, 0), 38, LADDER_LV(2), -12, 0, 0, 0, 60, 40},    /* Zap Bass */
 };
-#undef LADDER_GL
 #undef LADDER_LV
+#undef O3
+static void ladder_preset_x(int16_t *p, uint32_t pi)
+{
+    const ladder_x_t *x = &LADDER_X[pi];
+    p[MINI_LAW] = 1;
+    p[MINI_FATK] = x->fa;
+    p[MINI_FDEC] = x->fd;
+    p[MINI_FSUS] = x->fs;
+    p[MINI_TRK] = x->trk;
+    p[MINI_O3] = x->o3;
+    p[P_ED_FX] = x->pw;
+    p[P_LEVEL] = x->level;
+    p[P_TRANS] = x->trans;
+    p[P_GLIDE] = x->glide;
+    p[P_LD_PIT] = x->ldpit;
+    p[P_LD_FLT] = x->ldflt;
+    p[P_LRATE] = x->lrate;
+    p[P_ED_PIT] = x->edpit;
+}
 
 /* (ladder_spread: engines.c yei_uni_spread, Yei Edition: voice.c has moved ph[0] already) */
 
@@ -222,37 +140,6 @@ static const engine_t ENG_LADDER = {
     .presets = LADDER_PRESETS,
     .npresets = NELEM(LADDER_PRESETS),
     .knob = {P_E5, P_E6, P_ATK, P_REL},
-    .note_on = ladder_note_on,
-    .render = ladder_render,       /* (keep 0: ladder_note_on keeps the states of a sounding voice itself) */
+    .note_on = mini_note_on,
+    .render = ladder_render,       /* (keep 0: mini_note_on keeps the states of a sounding voice itself) */
 };
-
-/* (1.1) the ladder for the other classic engines (POLYMOD, DCO, ACID): a stage's coefficient for a cutoff
- * (0..127 << 8: g / (1 + g), Q16, from SVF_G's tan) and one TPT one-pole stage of it */
-static inline int32_t lad_gk(int32_t cut)
-{
-    int32_t ci, g;
-    cut = clamp(cut, 0, 127 << 8);
-    ci = cut >> 8;
-    g = SVF_G[ci];
-    if (ci < 127)
-        g += ((SVF_G[ci + 1] - g) * (cut & 255)) >> 8;
-    return (int32_t)(((uint32_t)g << 16) / (uint32_t)(4096 + g));
-}
-static inline int32_t lad_tpt(int32_t x, int32_t *s, int32_t gk)
-{
-    int32_t v = mulq16(x - *s, (uint32_t)gk), y = v + *s;
-    *s = y + v;
-    return y;
-}
-/* the four stages with the output fed back by k (Q12) through a saturating input stage; st[0..3] the stages,
- * st[4] the last output */
-static inline int32_t lad4(int32_t x, int32_t *st, int32_t gk, int32_t k)
-{
-    int32_t y = softclip(x - ((k * st[4]) >> 12));
-    y = lad_tpt(y, &st[0], gk);
-    y = lad_tpt(y, &st[1], gk);
-    y = lad_tpt(y, &st[2], gk);
-    y = lad_tpt(y, &st[3], gk);
-    st[4] = y;
-    return y;
-}

@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-only
- * LIVEnPERF Yei Edition 0.2: HOLD without the ARP (the Juno-106's HOLD) and < / > held = the next / previous synth, on
+ * LIVEnPERF Yei Edition 0.5: HOLD only with the ARP (HOLD-B); built with -DYEI_HOLD_SOLO=1, 0.2's HOLD without the ARP (the Juno-106's HOLD) and < / > held = the next / previous synth, on
  * the host with the real audio path (mix_block, events_block, seq.c, the voices) as tests/yei_arp_test.c builds it:
  *   HOLD-1  HOLD on (the pad), the ARP off: a chord let go sounds on; HOLD off ends it (every synth, J-MINI mono)
  *   HOLD-2  a new chord: played after every key was let go it replaces the held one; a key played while others are
  *           down joins it (the ARP latch's rule: arp_phys); a key down when HOLD goes off sounds on until let go;
  *           keys down when HOLD goes on are held
- *   HOLD-3  ARP on with HOLD's notes: they become the latched arp chord (their own voices end); ARP off: the latched
- *           chord sounds on, held; HOLD off then: nothing
+ *   HOLD-3  ARP on with HOLD's notes: they become the latched arp chord (their own voices end); ARP off (0.4): the
+ *           latched chord goes, HOLD stays on and holds the next chord; HOLD off then: nothing
  *   HOLD-4  a preset load (the same synth, another synth) with HOLD's notes: they sound on the new preset (or end
  *           cleanly on an engine switch); MIDI IN notes held; All Notes Off / All Sound Off end them
  *   HOLD-5  a fuzz (keys, MIDI IN, HOLD, ARP, preset loads, All Notes Off, BPM): while HOLD holds without the ARP every
@@ -14,7 +14,7 @@
  *   HOLD-6  (0.3) OCT+ / OCT- with HOLD on move the held chord: without the ARP it sounds again an octave up / down (the
  *           old pitches ended), with the ARP the arpeggio plays the moved notes; a key still down when OCT moves it,
  *           let go, leaves the moved note held; HOLD off: nothing left (every synth)
- *   SYN-1   < / > held 0.6 s: J-106 -> J-MINI -> J-PRO -> J-FISA -> J-C80 -> J-106 (and back), the first preset of each,
+ *   SYN-1   < / > held 0.6 s: J-106 -> J-MINI -> J-PRO -> J-FISA -> J-C80 -> J-CZ1 -> J-B3 -> J-106 (and back), the first preset of each,
  *           the name shown; a tap steps one preset on its release, a hold steps none before its jump
  *   cc -O1 -w -Ibuild/gen -Ifirmware/src -Itests -o build/host/yei_hold_test tests/yei_hold_test.c -lm
  *   (build/gen as tests/yei_render.sh makes it) */
@@ -291,8 +291,15 @@ static void t_arp_handover(void)
         yrun_ms(300);
         t->p[P_AMODE] = 0;
         yrun_ms(500);
-        CK(yheard(2) && t->nheld == 2u && !t->arp_note, "HOLD-3", "%s: ARP off with HOLD: the latched chord sounds on "
-           "(notes %u, held %u)", SYN[s].name, ynotes(), t->nheld);
+        CK(!ygates() && !t->nheld && !t->arp_note && t->p[P_AHOLD], "HOLD-3", "%s: ARP off with HOLD (0.4): the latched "
+           "chord goes, HOLD stays on (gates %u, held %u)", SYN[s].name, ygates(), t->nheld);
+        ykey(4, 1);                                     /* .. and holds the next chord played */
+        ykey(7, 1);
+        ykey(4, 0);
+        ykey(7, 0);
+        yrun_ms(300);
+        CK(yheard(2) && t->nheld == 2u, "HOLD-3", "%s: then a chord: held (notes %u, held %u)", SYN[s].name, ynotes(),
+           t->nheld);
         t->p[P_AHOLD] = 0;
         yrun_ms(500);
         CK(!ygates() && !t->nheld, "HOLD-3", "%s: then HOLD off: silence (gates %u)", SYN[s].name, ygates());
@@ -580,25 +587,33 @@ static void ybtn(uint32_t b, int down)
 static uint32_t ysynth(void) { return jr_synth_of(TSEL); }
 static void t_synth_jump(void)
 {
-    static const uint32_t ORDER[5] = {0, 1, 2, 3, 4};   /* A M P O E: J-106 J-MINI J-PRO J-FISA J-C80 */
+    /* jr106.c's lists in their order: J-106, every other synth, J-FAV the last (0.6: empty, a stop: the sound kept,
+     * it says so). By the list's length, so a synth added to it needs no change here */
+    const uint32_t NL = JR_LUSER + 1u;
     uint32_t i, ok = 1, c0, c1, ms;
-    char seen[96] = "";
+    char seen[256] = "";
     ysetup();
     yload(0);
-    for (i = 0; i < 5u; i++) {                          /* > held: forward, round */
-        uint32_t want = ORDER[(i + 1u) % 5u];
+    for (i = 0; i < NL; i++) {                          /* > held: forward, round */
+        uint32_t want = (i + 1u) % NL;
         jr_synth_jump(1);
-        ok &= ysynth() == want && jr_cur(TSEL) == jr_synth_first(want) && !strcmp(ui.msg, JR_SYN_NAME[want]);
+        if (want == JR_LUSER)
+            ok &= ysynth() == i && !strcmp(ui.msg, "J-FAV EMPTY: HOLD BT");
+        else
+            ok &= ysynth() == want && jr_cur(TSEL) == jr_synth_first(want) && !strcmp(ui.msg, JR_SYN_NAME[want]);
         str_cpy(seen + str_len(seen), ui.msg, sizeof seen - str_len(seen));
         str_cpy(seen + str_len(seen), " ", sizeof seen - str_len(seen));
     }
     CK(ok && ysynth() == 0u, "SYN-1", "> held from J-106: %s(the first preset of each, its name)", seen);
     ok = 1;
     seen[0] = 0;
-    for (i = 0; i < 5u; i++) {                          /* < held: back */
-        uint32_t want = ORDER[(5u - 1u - i) % 5u];
+    for (i = 0; i < NL; i++) {                          /* < held: back */
+        uint32_t want = (NL - 1u - i) % NL;
         jr_synth_jump(-1);
-        ok &= ysynth() == want && jr_cur(TSEL) == jr_synth_first(want);
+        if (want == JR_LUSER)
+            ok &= ysynth() == 0u && !strcmp(ui.msg, "J-FAV EMPTY: HOLD BT");
+        else
+            ok &= ysynth() == want && jr_cur(TSEL) == jr_synth_first(want);
         str_cpy(seen + str_len(seen), ui.msg, sizeof seen - str_len(seen));
         str_cpy(seen + str_len(seen), " ", sizeof seen - str_len(seen));
     }
@@ -653,14 +668,69 @@ static void t_synth_jump(void)
     yquiet(0, 0);
 }
 
+
+/* ---------------------------------------------------------------- HOLD-B (0.5) --- */
+/* Yei 0.5 (JJ, Jim's option B): HOLD only with the ARP. With the ARP off NOTE REPEAT says so and HOLD stays off (a chord
+ * let go ends); with the ARP on it latches the arpeggio; the ARP off takes HOLD with it */
+static void t_hold_arp_only(void)
+{
+    uint32_t s;
+    for (s = 0; s < 5u; s++) {
+        track_t *t;
+        ysetup();
+        yload(SYN[s].preset);
+        t = TSEL;
+        t->p[P_AMODE] = 0;
+        t->p[P_AHOLD] = 0;
+        ui.msg[0] = 0;
+        yhold_btn();
+        CK(!t->p[P_AHOLD] && strstr(ui.msg, "ARP IS OFF"), "HOLD-B", "%s: ARP off: NOTE REPEAT leaves HOLD off, says "
+           "'%s'", SYN[s].name, ui.msg);
+        ykey(0, 1);
+        ykey(4, 1);
+        ykey(7, 1);
+        yrun_ms(100);
+        ykey(0, 0);
+        ykey(4, 0);
+        ykey(7, 0);
+        yrun_ms(1500);
+        CK(!ygates() && !t->nheld, "HOLD-B", "%s: ARP off: a chord let go ends (gates %u, held %u)", SYN[s].name,
+           ygates(), t->nheld);
+        t->p[P_AMODE] = 1;
+        yrun_ms(50);
+        yhold_btn();
+        CK(t->p[P_AHOLD] == 1, "HOLD-B", "%s: ARP on: NOTE REPEAT turns HOLD on", SYN[s].name);
+        ykey(0, 1);
+        ykey(4, 1);
+        ykey(7, 1);
+        yrun_ms(100);
+        ykey(0, 0);
+        ykey(4, 0);
+        ykey(7, 0);
+        max_gate = 0;
+        yrun_ms(1500);
+        CK(max_gate > 0u && t->nheld == 3u, "HOLD-B", "%s: ARP + HOLD: the chord let go arpeggiates on (held %u)",
+           SYN[s].name, t->nheld);
+        t->p[P_AMODE] = 0;
+        yrun_ms(1500);
+        CK(!t->p[P_AHOLD] && !ygates() && !t->nheld, "HOLD-B", "%s: ARP off: HOLD off with it, nothing sounds "
+           "(gates %u, held %u)", SYN[s].name, ygates(), t->nheld);
+        yquiet("HOLD-B", SYN[s].name);
+    }
+}
+
 int main(void)
 {
     const char *f = getenv("FUZZ");
+#if YEI_HOLD_SOLO                                       /* (0.2's HOLD without the ARP: -DYEI_HOLD_SOLO=1) */
     t_hold_sustains();
     t_replace_add();
     t_arp_handover();
     t_load_midi_panic();
     t_hold_oct();
+#else
+    t_hold_arp_only();
+#endif
     t_synth_jump();
     t_fuzz(f ? (uint32_t)atoi(f) : 3000u);
     printf("yei hold: %s (%d FAIL)\n", nfail ? "FAILED" : "all ok", nfail);

@@ -14,8 +14,19 @@
 #   voices          the budget of 8, steal fades, MONO / LEGATO / UNISON keep their note, the VOICE cap,
 #                   no hanging notes on any MIDI / key routing.
 # YEI (tests/yei_engines_test.c, tests/yei_panels_test.c): Yei Edition's engines LADDER POLYMOD DUAL and WHEEL's
-#                   COMBO sounds (every preset: load, ranges, names, sound, headroom, mix, levels, CPU per voice against
+#                   COMBO sounds (every preset: load, ranges, names, sound, headroom, mix, loudness, CPU per voice against
 #                   JUNO), the J-MONO / J-FIVE / J-COMBO / J-80 panel tables and their pad functions.
+# YEI J-8 (tests/yei_j8_test.c): the JU8 engine (eng_ju8.c, after Mini-Ju08) and its panel (yei_panels_j8.c): its 64
+#                   presets (load, ranges, names, sound, headroom, DC, the release ends), the extremes and random values
+#                   in every slot, the mix, the panel's knobs and pads, ENV-2's attack, no
+#                   clicks on a parameter jump / the SLOPE switch / a retrigger / a load, CPU per voice against JUNO.
+# YEI DX7 (tests/yei_dx7_test.c): J-DX7, the six-operator FM synth (eng_fm6.c, its 64 patches yei_dx7_patches.h from
+#                   tools/gen_yei_dx7.py, its panel yei_panels_dx7.c): every preset loads / sounds / keeps its headroom, a
+#                   harder key never softer, a key again as the first time, the macros, the faders on
+#                   the carriers, the operator switches, vibrato, the panel's knobs and pads, CPU per voice against JUNO.
+# YEI LEVEL (tests/yei_level_test.c, 0.6): every factory preset of the 11 synths as the keyboard loads and plays it: its
+#                   loudness (LUFS) inside its synth's band, 4 notes at velocity 127 (five voicings) under the limiter
+#                   at VOLUME 10. tools/yei_levels.py measures with it and writes each preset's LEVEL.
 # YEI RAMP (tests/yei_ramp_test.c, 0.2): a part's LEVEL, PAN, sends and MASTER ramped per sample (fx.c tr_begin,
 #                   master_ramp): a knob jumping between blocks, the output's largest sample-to-sample jump ramped vs
 #                   stepped (as before), plain / SPREAD / Jr-106's chorus, every gain exactly at its target after.
@@ -24,8 +35,19 @@
 # YEI CLICK (tests/yei_click_test.c, 0.2): the five synths holding a note, a change between two blocks (CUT, RES, the
 #                   oscillator mixes, J-106's chorus OFF / I / II, a MONO retrigger, a voice stolen, a preset load):
 #                   the output's largest jump against the sound's own steepest step.
+# YEI FX (tests/yei_fx_test.c, 0.6): the effects while sounding: J-106's chorus, DIST and INSERT after the last voice,
+#                   DRIVE from and to 0, FLANG / CHOR starting, REV TYPE and DLY TYPE turned, a loud chord into the
+#                   delay, the reverb's send past its range, a preset's first note free of the LEVEL / PAN before.
+# YEI REV (tests/yei_rev_test.c, 0.6): REV TYPE's seven reverbs in stereo: left / right correlation and balance, the mono
+#                   sum as before, no colour of its own in an ear, exact silence at the end, the type turned without a click.
+# YEI OVF (tests/yei_ovf_test.c, 0.6, after LIVEnPERF's lnp_ovf24_test.c): no sum past 32 bits: the 600 presets at full,
+#                   8 notes, 22 settings of the effects, under UBSan (FUZZ=n: n more with every knob at random).
 # YEI VIB (tests/yei_vib_test.c, 0.3): the mod wheel as vibrato on the five synths (voice.c track_render): a held note's
 #                   pitch tracked, swinging with the wheel at 127, steady at 0.
+# YEI VOICE (tests/yei_voice_test.c, 0.6): a voice's joins and ends on every preset of the eleven synths (voice.c "a sound
+#                   load", voice_smooth, voice_soft): loads over a chord, the same note again, steals, UNISON, CC 120.
+# YEI GLIDE (tests/yei_glide_test.c, 0.6): GLIDE on the ten synths that have it (voice.c gl_rate, glide_from): the knob's
+#                   law, POLY MONO LEGATO UNISON joined and detached, chords, GLMOD TIME, the pads' times, the presets'.
 # FELUCCA-ENGINES (engines/tests, MIT): ANALOG LOFI TRIO WHEEL NOISE on their own host against their golden renders,
 #                   once with their own tables and once with build/gen's (the two generators agree).
 # ENGINE MEMORY (tests/union_test.c, 1.5): engine switches on a part (every pair and A -> B -> A of the engines that
@@ -176,7 +198,7 @@
 # PHYS (tests/phys_test.c): stability over the whole parameter and pitch range, the worst-case cost against
 #                   the heaviest factory preset, demos in build/phys_demo/; tests/phys_ref.cpp compares the
 #                   fixed-point models with DaisySP's float originals when DaisySP is there (DAISYSP=path).
-# DRUM (tests/drum_test.c): the drum voices (src/drum_voice.c): pitch, decay, centroid and level against
+# DRUM (tests/drum_test.c): the drum voices (shared/engines/je_beat.c): pitch, decay, centroid and level against
 #                   Felucca's targets, the controls' directions, no clipping, DC, retriggers, the hat choke, the
 #                   kick on a small speaker; the DRUM engine (src/eng_drum.c): its key map, the 8 lanes together,
 #                   one hit per lane, the choke between lanes; the cost per voice; demos in build/drum_demo/.
@@ -291,11 +313,25 @@ run "the same under ASan + UBSan (no -fwrapv: signed overflow is caught), J-106 
 # others are down joins, ARP on / off hands the chord over, preset loads, MIDI IN, All Notes / Sound Off, a fuzz: no
 # orphaned voice, nothing left sounding), 0.3: OCT- / OCT+ move HOLD's chord (with and without the ARP), and < / > held = the next / previous synth (A M P O E; a tap steps on release)
 $CC -O1 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_hold_test" tests/yei_hold_test.c -lm
-run "Yei Edition 0.2 HOLD without ARP (replace / add, ARP hand-over, loads, MIDI, panic, fuzz) and < / > held: next synth" \
-    "$OUT/yei_hold_test"
+run "Yei Edition 0.5 HOLD only with the ARP, < / > held: next synth, a fuzz" "$OUT/yei_hold_test"
+$CC -O1 -w -DYEI_HOLD_SOLO=1 -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_hold_solo" tests/yei_hold_test.c -lm
+run "0.2's HOLD without ARP (-DYEI_HOLD_SOLO=1: replace / add, ARP hand-over, loads, MIDI, panic, OCT)" "$OUT/yei_hold_solo"
 $CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w \
     -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_hold_san" tests/yei_hold_test.c -lm
 run "the same under ASan + UBSan (no -fwrapv), a longer fuzz" env FUZZ=8000 ASAN_OPTIONS=detect_leaks=0 "$OUT/yei_hold_san"
+
+# Yei 0.6 (tests/yei_quiet_test.c): the flash writes wait for silence (quiet.c), the real audio ISR on a simulated DMA whose
+# erases keep the interrupts off for 40 ms; TAILS=1: every preset's tail. (tests/yei_pads_test.c): the pads as function buttons,
+# and TAP's time. (tests/yei_lights_test.c): the 11 synths' 16 pads on every preset: their lights, their colours, pad 1
+$CC -O1 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_quiet_test" tests/yei_quiet_test.c -lm
+run "Yei Edition 0.6: no flash write cuts the sound (saves, settings, autosave, erases ahead, the editor), several waiting, power cuts, a flash that fails" "$OUT/yei_quiet_test"
+$CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w \
+    -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_quiet_san" tests/yei_quiet_test.c -lm
+run "the same under ASan + UBSan (no -fwrapv)" env ASAN_OPTIONS=detect_leaks=0 "$OUT/yei_quiet_san"
+$CC -O1 -w -Ifirmware/hal -o "$OUT/yei_pads_test" tests/yei_pads_test.c -lm
+run "Yei Edition 0.6: SMK-37 pads as function buttons: one press = one action on noisy pressure traces, double taps, notes and drums as before; TAP's time and tempo" "$OUT/yei_pads_test"
+$CC -O1 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_lights_test" tests/yei_lights_test.c -lm
+run "Yei Edition 0.6: 11 synths x 16 pads: the light says the state (off dark, options in even steps), no white pads, TAP red, pad 1 always does something" "$OUT/yei_lights_test"
 
 # LIVEnPERF Yei Edition (0.1.1): install-cut protection from LIVEnPERF 0.8: the SMK loader copies an older app's
 # record (0xBFF00) to 0xBEF00 before it blanks the app start (the cut tests themselves are in ldr_test, below)
@@ -458,8 +494,27 @@ if [ -f build/gen/felucca_tables.h ]; then
     $CC -O2 -w -Ibuild/gen -Ifirmware/src -o "$OUT/reverb_test" tests/reverb_test.c -lm
     mkdir -p build/reverb_demo
     run "REVERB TYPE: ROOM / SPRING bit-identical, SPRING and HALL decay / stability / level, HALL silence / stereo / ringing, model changes, cost, demos" "$OUT/reverb_test" build/fx_demo build/reverb_demo
-    $CC -O2 -w -Ibuild/gen -Ifirmware/src -o "$OUT/yei_engines_test" tests/yei_engines_test.c -lm
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_engines_test" tests/yei_engines_test.c -lm
     run "Yei Edition: J-MONO (LADDER), J-FIVE (POLYMOD), J-COMBO (WHEEL COMBO), J-80 (DUAL): every preset loads, sounds, no overflow / clipping, levels, CPU per voice vs JUNO" "$OUT/yei_engines_test"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_level_test" tests/yei_level_test.c -lm
+    run "Yei Edition 0.6: every preset of the 11 synths as loud (LUFS), and 4 notes at velocity 127 under the limiter at VOLUME 10" "$OUT/yei_level_test"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_j8_test" tests/yei_j8_test.c -lm
+    run "Yei Edition: J-8 (JU8, after Mini-Ju08): 64 presets load, sound, no overflow / DC, levels, extremes, the panel and its pads, no clicks, CPU per voice vs JUNO" "$OUT/yei_j8_test"
+    $CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w -Ibuild/gen -Ifirmware/src -Itests \
+        -o "$OUT/yei_j8_san" tests/yei_j8_test.c -lm
+    run "the same under ASan + UBSan (no -fwrapv), without the CPU part" env ASAN_OPTIONS=detect_leaks=0 CPU=0 "$OUT/yei_j8_san"
+    $CC -O1 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_pro_test" tests/yei_pro_test.c -lm
+    run "Yei Edition 0.6.4: J-PRO against the original's service manual: the filter's tuning and self-oscillation, KEY TRACK, POLY MOD in octaves, the pulse's width and height, the volume's law, SYNC between the harmonics, the filter envelope" "$OUT/yei_pro_test"
+    $CC -O1 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_cz_test" tests/yei_cz_test.c -lm
+    run "Yei Edition 0.6: J-CZ1's engine (je_cz1.c): the eight waves against the chip's arithmetic, the pitch's limit on DCW, the DCA in dB, the DCW envelope (own / the faders'), a 0.6 sound's defaults, line 2 / RING / NOISE / the pitch envelope, no clicks, no DC" "$OUT/yei_cz_test"
+    $CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w -Ibuild/gen -Ifirmware/src -Itests \
+        -o "$OUT/yei_cz_san" tests/yei_cz_test.c -lm
+    run "the same under ASan + UBSan (no -fwrapv)" env ASAN_OPTIONS=detect_leaks=0 "$OUT/yei_cz_san"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_dx7_test" tests/yei_dx7_test.c -lm
+    run "Yei Edition: J-DX7 (FM6): 64 presets load, sound, headroom, touch, levels; macros, faders, operator switches, vibrato; the panel; CPU per voice vs JUNO" "$OUT/yei_dx7_test"
+    $CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w -Ibuild/gen -Ifirmware/src -Itests \
+        -o "$OUT/yei_dx7_san" tests/yei_dx7_test.c -lm
+    run "the same under ASan + UBSan (no -fwrapv; without the CPU part)" env CPU=0 ASAN_OPTIONS=detect_leaks=0 "$OUT/yei_dx7_san"
     $CC -O2 -w -Ibuild/gen -Ifirmware/src -o "$OUT/yei_ramp_test" tests/yei_ramp_test.c -lm
     run "Yei Edition 0.2: LEVEL / PAN / sends / MASTER ramped per sample (no zipper clicks), ramped vs stepped jumps, SPREAD, Jr-106 chorus, exact at target" "$OUT/yei_ramp_test"
     $CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w -Ibuild/gen -Ifirmware/src \
@@ -470,6 +525,19 @@ if [ -f build/gen/felucca_tables.h ]; then
     $CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w -Ibuild/gen -Ifirmware/src \
         -o "$OUT/yei_click_san" tests/yei_click_test.c -lm
     run "the same under ASan + UBSan (no -fwrapv)" env ASAN_OPTIONS=detect_leaks=0 "$OUT/yei_click_san"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_fx_test" tests/yei_fx_test.c -lm
+    run "Yei Edition 0.6: the effects' own clicks: a part's tail after its last voice, DRIVE 0 <-> 1, FLANG / CHOR starting, REV TYPE, DLY TYPE, the delay's headroom, the reverb's input, a preset's first note after another LEVEL / PAN" "$OUT/yei_fx_test"
+    $CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w -Ibuild/gen -Ifirmware/src -Itests \
+        -o "$OUT/yei_fx_san" tests/yei_fx_test.c -lm
+    run "the same under ASan + UBSan (no -fwrapv)" env ASAN_OPTIONS=detect_leaks=0 "$OUT/yei_fx_san"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_rev_test" tests/yei_rev_test.c -lm
+    run "Yei Edition 0.6: REV TYPE's seven reverbs in stereo (correlation, balance), in mono as before, no ringing of its own in an ear, silent at the end, no click when turned" "$OUT/yei_rev_test"
+    $CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w -Ibuild/gen -Ifirmware/src -Itests \
+        -o "$OUT/yei_rev_san" tests/yei_rev_test.c -lm
+    run "the same under ASan + UBSan (no -fwrapv)" env ASAN_OPTIONS=detect_leaks=0 "$OUT/yei_rev_san"
+    $CC -O1 -w -fsanitize=signed-integer-overflow,integer-divide-by-zero -Ibuild/gen -Ifirmware/src -Itests \
+        -o "$OUT/yei_ovf_test" tests/yei_ovf_test.c -lm
+    run "Yei Edition 0.6: no sum past 32 bits in the render: the 600 presets at full, 8 notes, every effect, REV and DLY TYPE, the rotary at eight phases, 40 settings with the knobs at random (UBSan)" env FUZZ=40 "$OUT/yei_ovf_test"
     $CC -O2 -w -Ibuild/gen -Ifirmware/src -o "$OUT/yei_vib_test" tests/yei_vib_test.c -lm
     run "Yei Edition 0.3: the mod wheel is vibrato on the five synths (127: the pitch swings, 0: steady)" "$OUT/yei_vib_test"
     $CC -O2 -w -Ibuild/gen -Ifirmware/src -o "$OUT/yei_velo_test" tests/yei_velo_test.c -lm
@@ -479,10 +547,38 @@ if [ -f build/gen/felucca_tables.h ]; then
     run "the same under ASan + UBSan (no -fwrapv)" env ASAN_OPTIONS=detect_leaks=0 "$OUT/yei_velo_san"
     $CC -O1 -w -DVELO_PERSIST -Ibuild/gen -Ifirmware/src -o "$OUT/yei_velo_persist" tests/yei_velo_test.c
     run "Yei Edition 0.2: VELOCITY kept with the settings (round trip, older records, unknown bytes, DIGITAL's favourites)" "$OUT/yei_velo_persist"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_voice_test" tests/yei_voice_test.c -lm
+    run "Yei Edition 0.6: every preset of the eleven synths: a load over notes, the same note again, notes past the voices, UNISON, ends, the notes of a load's fade, J-PRO's DC, the rotary: no clicks, no note lost" "$OUT/yei_voice_test"
+    $CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w -Ibuild/gen -Ifirmware/src -Itests \
+        -o "$OUT/yei_voice_san" tests/yei_voice_test.c -lm
+    run "the same under ASan + UBSan (no -fwrapv), every 8th preset" env STEP=8 ASAN_OPTIONS=detect_leaks=0 "$OUT/yei_voice_san"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_eng_test" tests/yei_eng_test.c -lm
+    run "Yei Edition 0.6: the four new engines: equal notes as loud, a cut J-CZ1 voice's end, J-DX7's tremolo, ends and ALGORITHM, J-8's LFO MOD and first note, the accent, CC 74 / 71, a sent voice saved with BT" "$OUT/yei_eng_test"
+    $CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w -Ibuild/gen -Ifirmware/src -Itests \
+        -o "$OUT/yei_eng_san" tests/yei_eng_test.c -lm
+    run "the same under ASan + UBSan (no -fwrapv), every 5th preset" env STEP=5 ASAN_OPTIONS=detect_leaks=0 "$OUT/yei_eng_san"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_glide_test" tests/yei_glide_test.c -lm
+    run "Yei Edition 0.6: GLIDE on every synth: the knob 10 ms .. 3 s an octave, every note from the one before in POLY / MONO / LEGATO / UNISON, chords, the pads, the presets' times, steals without clicks" "$OUT/yei_glide_test"
+    $CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w -Ibuild/gen -Ifirmware/src -Itests \
+        -o "$OUT/yei_glide_san" tests/yei_glide_test.c -lm
+    run "the same under ASan + UBSan (no -fwrapv)" env ASAN_OPTIONS=detect_leaks=0 "$OUT/yei_glide_san"
     $CC -O1 -w -Ibuild/gen -Ifirmware/src -o "$OUT/yei_panels_test" tests/yei_panels_test.c -lm
     run "Yei Edition: the J-MINI / J-PRO / J-FISA / J-C80 panel tables (every knob a real parameter) and their pads" "$OUT/yei_panels_test"
     $CC -O2 -w -Ibuild/gen -Ifirmware/src -o "$OUT/yei_knobs_test" tests/yei_knobs_test.c -lm
     run "Yei Edition 0.3: the knobs and pads that replaced the duplicates change the sound on their engine (LFO DELAY, UNI DETUNE, LFO > AMP, SPREAD, CHORUS, UNISON, GLIDE, LFO WAVE, LFO TRIG, MONO, OSC 3)" "$OUT/yei_knobs_test"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_keep_test" tests/yei_keep_test.c -lm
+    run "Yei Edition: the sounds saved in 0.6.3 sound the same, sample by sample" "$OUT/yei_keep_test"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_mini_test" tests/yei_mini_test.c -lm
+    run "Yei Edition: J-MINI (LADDER) by its original's service manual: the resonance in tune, the waves' heights and widths, the filter's contour, tracking, oscillator 3, free phases" "$OUT/yei_mini_test"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_b3_test" tests/yei_b3_test.c -lm
+    run "Yei Edition: J-B3 (TONE, engine 17) by the service manual: one generator of 91 tones, its foldback, the complex tones, the percussion's one envelope, the scanner's vibrato" "$OUT/yei_b3_test"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_c80_test" tests/yei_c80_test.c -lm
+    run "Yei Edition: J-C80 (DUAL, engine 16) by the service manual: the sine past the filters, Q 0.5 .. 5, the filters' envelope, velocity and touch, the ring modulator" "$OUT/yei_c80_test"
+    $CC -O2 -w -Ibuild/gen -Ifirmware/src -Itests -o "$OUT/yei_obx_test" tests/yei_obx_test.c -lm
+    run "Yei Edition: J-OBX (OBX, engine 19): the presets, tuning, the 12 / 24 dB filter, its envelope, SYNC, the LFO's routing, no clicks, levels, CPU per voice vs JUNO" "$OUT/yei_obx_test"
+    $CC -O1 -g -fsanitize=address,undefined -fno-sanitize=shift -fno-sanitize-recover=all -w -Ibuild/gen -Ifirmware/src -Itests \
+        -o "$OUT/yei_obx_san" tests/yei_obx_test.c -lm
+    run "the same under ASan + UBSan (no -fwrapv)" env CPU=0 ASAN_OPTIONS=detect_leaks=0 "$OUT/yei_obx_san"
     $CC -O2 -w -Ibuild/gen -Ifirmware/src -o "$OUT/regress" tests/regress.c -lm
     run "regression: golden renders, health, voices, CPU budget (2ND CORE OFF: one core)" "$OUT/regress" tests/golden.txt tests/cpu_baseline.txt
     $CC -O2 -w -DFELUCCA_CPU2=0 -Ibuild/gen -Ifirmware/src -o "$OUT/regress_cpu2_0" tests/regress.c -lm

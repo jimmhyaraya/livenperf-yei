@@ -27,7 +27,11 @@
  *   - the sine is Felucca's 1024-point SINE (Q15), linearly interpolated, scaled by the Q24 gain to msfa's
  *     Q24 operator output;
  *   - a block is CTL (32) samples (msfa: 64);
- *   - no portamento, no operator switches, no controllers (mod wheel, breath, ...): Felucca's matrix does that.
+ *   - an operator's amplitude modulation reads the Q30 mantissa down to msfa's scale (before 2026-12-22 up: it wrapped
+ *     and muted the operator), and a note's end looks at the envelope, not at the tremolo's trough;
+ *   - no portamento, no controllers (mod wheel, breath, ...): Felucca's matrix does that; the operator switches are
+ *     fm6_note_compute's off (LIVEnPERF Yei Edition's OP pads, 2026); the modulated phase is summed unsigned (it
+ *     wraps as the accumulator does: no signed overflow, 2026).
  * The patch is the 155-byte single-voice layout (FP_* below), operator 0 = the sixth operator, as msfa. */
 
 #define FM6_N CTL
@@ -118,11 +122,14 @@ static void fm6_env_advance(fm6_env_t *e, const uint8_t *op, uint32_t ix)
     e->inc = (4 + (qrate & 3)) << (2 + FM6_LG_N + (qrate >> 2));
 }
 
-static void fm6_env_init(fm6_env_t *e, const uint8_t *op, int32_t outlevel, int32_t rate_scaling)
+static void fm6_env_init(fm6_env_t *e, const uint8_t *op, int32_t outlevel, int32_t rate_scaling, int fresh)
 {
+    /* still sounding: from the level it has, as the instrument's, at this key's and velocity's (from 0 the old sound
+     * was cut in one block) */
+    e->level = fresh ? 0 : e->level + (outlevel - e->outlevel) * 65536;
+    e->level = e->level < 0 ? 0 : e->level;
     e->outlevel = (int16_t)outlevel;
     e->rscale = (uint8_t)rate_scaling;
-    e->level = 0;
     e->down = 1;
     fm6_env_advance(e, op, 0);
 }
@@ -337,10 +344,10 @@ static __attribute__((noinline)) void fm6_op_run(int32_t *out, const int32_t *in
 {
     int32_t dg = (g2 - g1 + (FM6_N >> 1)) >> FM6_LG_N, g = g1;
     uint32_t i;
-    if (in && add)
-        FM6_OP_LOOP(phase + in[i], +=)
+    if (in && add)                               /* (the phase wraps: unsigned sums, as the accumulator's) */
+        FM6_OP_LOOP((int32_t)((uint32_t)phase + (uint32_t)in[i]), +=)
     else if (in)
-        FM6_OP_LOOP(phase + in[i], =)
+        FM6_OP_LOOP((int32_t)((uint32_t)phase + (uint32_t)in[i]), =)
     else if (add)
         FM6_OP_LOOP(phase, +=)
     else
@@ -357,7 +364,7 @@ static __attribute__((noinline)) void fm6_op_fb(int32_t *out, int32_t phase, int
         int32_t s = (y0 + y) >> (shift + 1);
         g += dg;
         y0 = y;
-        y = (int32_t)(((int64_t)fm6_sin(phase + s) * g) >> 15);
+        y = (int32_t)(((int64_t)fm6_sin((int32_t)((uint32_t)phase + (uint32_t)s)) * g) >> 15);
         out[i] = add ? out[i] + y : y;
         phase = (int32_t)((uint32_t)phase + (uint32_t)freq);
     }
@@ -416,6 +423,7 @@ typedef struct {                 /* a sounding note (msfa's note): 244 bytes */
     uint8_t fixed;               /* bit k: operator k has a fixed frequency */
     uint8_t live, down, rsv;
     int32_t dc;                  /* (eng_fm6.c) the output's DC blocker */
+    int32_t k, kt;               /* (eng_fm6.c) its level, UNISON's or a key's own, as it was struck; where it goes */
 } fm6_note_t;
 
 static const int32_t FM6_COARSE[32] = {
@@ -488,7 +496,7 @@ static void fm6_note_init(fm6_note_t *n, const uint8_t *p, int32_t note, int32_t
         int32_t ol = fm6_scaleout(op[FP_OL]) + fm6_scale_level(note, op);
         ol = (ol > 127 ? 127 : ol) << 5;
         ol += fm6_scale_vel(vel, op[FP_KVS]);
-        fm6_env_init(&n->env[k], op, ol < 0 ? 0 : ol, fm6_scale_rate(note, op[FP_RS]));
+        fm6_env_init(&n->env[k], op, ol < 0 ? 0 : ol, fm6_scale_rate(note, op[FP_RS]), fresh);
         n->base[k] = fm6_osc_base(op, note, 0);
         n->fixed |= (uint8_t)((op[FP_MODE] & 1u) << k);
     }
@@ -514,10 +522,10 @@ static int32_t fm6_note_logfreq(int32_t pitch16, int32_t fine)
 
 /* one block (msfa note compute): the LFO's value and delay (Q24), the note's log2 frequency, the patch's
  * algorithm and feedback (already through the macros), dt[k]: a pitch offset per operator (Q24),
- * modlvl: a level offset of the operators that are not carriers (Q24 log2). Writes out (Q24); 0 = silent
- * (out untouched) */
+ * modlvl: a level offset of the operators that are not carriers (Q24 log2), off: bit k: operator k switched off (its
+ * envelope runs on, its level 0: back at once when it is switched on). Writes out (Q24); 0 = silent (out untouched) */
 static int fm6_note_compute(fm6_note_t *n, const uint8_t *p, int32_t *out, int32_t lfo_val, int32_t lfo_delay,
-                             int32_t logfreq, uint32_t alg, int32_t fb, const int32_t *dt, int32_t modlvl)
+                             int32_t logfreq, uint32_t alg, int32_t fb, const int32_t *dt, int32_t modlvl, uint32_t off)
 {
     uint32_t pmd = (uint32_t)((p[FP_LPMD] % 100u) * 165u >> 6) * (uint32_t)lfo_delay;   /* Q32 */
     int32_t senslfo = FM6_PMS[p[FP_LPMS] & 7u] * (lfo_val - (1 << 23));
@@ -535,19 +543,22 @@ static int fm6_note_compute(fm6_note_t *n, const uint8_t *p, int32_t *out, int32
         if (ams) {                                 /* msfa: pt = exp(sensamp / 262144 * 0.07 + 12.2) */
             uint32_t sensamp = (uint32_t)(((uint64_t)amod * ams) >> 24);
             int32_t lg = FM6_AMS_C0 + (int32_t)(((uint64_t)sensamp * FM6_AMS_K) >> 10);
-            uint32_t pt = fm6_mant(lg) << ((lg >> 24) - 16);   /* (2^17.6 .. 2^24.1: shift 1..8) */
+            uint32_t pt = fm6_mant(lg) >> (30 - (lg >> 24));   /* (2^17.6 .. 2^24.1 from the Q30 mantissa) */
             level -= (int32_t)(((uint64_t)(uint32_t)level * ((uint64_t)pt << 4)) >> 28);
         }
         if (!((car >> k) & 1u))
             level += modlvl;
+        if ((off >> k) & 1u)
+            level = 0;
         n->op[k].level_in = level < 0 ? 0 : level > (17 << 24) ? 17 << 24 : level;
     }
     return fm6_core_render(out, n->op, alg, n->fb, fb ? 8 - fb : 16);
 }
 
 /* the note can be dropped: every carrier silent for good (released and done, or held at a silent
- * sustain whose release can only fall) */
-static int fm6_note_done(const fm6_note_t *n, const uint8_t *p, uint32_t alg)
+ * sustain whose release can only fall). One with AMS is judged by its envelope: the tremolo's trough is not the end
+ * (off: fm6_note_compute's, a carrier switched off has no level to come back to) */
+static int fm6_note_done(const fm6_note_t *n, const uint8_t *p, uint32_t alg, uint32_t off)
 {
     uint32_t car = fm6_carriers(alg), k;
     for (k = 0; k < 6u; k++) {
@@ -555,6 +566,8 @@ static int fm6_note_done(const fm6_note_t *n, const uint8_t *p, uint32_t alg)
         if (!((car >> k) & 1u))
             continue;
         if (n->op[k].gain_out >= FM6_THRESH)
+            return 0;
+        if (p[k * FP_OP + FP_AMS] && !((off >> k) & 1u) && fm6_exp2(e->level - (14 << 24)) >= FM6_THRESH)
             return 0;
         if (e->ix < 3u)
             return 0;

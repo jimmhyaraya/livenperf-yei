@@ -12,16 +12,40 @@
 #pragma once
 #include <stdint.h>
 
-#define YEI_PRESET_MAX 576u              /* preset numbers 0..575 (the store's key space; 512 before J-C80's group E: the
+#define YEI_PRESET_MAX 1024u             /* preset numbers 0..1023 (the store's key space; J-8's J 832..895, room for
+                                          * two more groups; 832 before; 0.5: J-TAPE's T (the order's
+                                          * chunks 9: a stored order of 8 reads as before); 704 before J-BEAT's R (the
+                                          * order's chunks the same, 8); 0.4: 576 before J-CZ1's Z and
+                                          * J-B3's H, after U; 512 before J-C80's group E: the
                                           * flash layout is the same, format 1) */
 #ifndef YEI_NPRESETS
 #define YEI_NPRESETS 256u                /* the presets the firmware has (the panel defines it before this header:
                                           * factory + the synths' groups (+ U, if the panel numbers U as presets));
                                           * the default order is 0..YEI_NPRESETS-1 */
 #endif
+/* (Yei 0.3.1, JJ) the natural (factory) order: each synth's list as the player numbers it. J-MINI (group M, 4) and
+ * J-PRO (group P, 5) have INIT at their 4th / 5th place (LIVEnPERF's: the sounds added after it); it goes to their
+ * 24th, the ones after it one up. The keys (the user's versions) stay: only the order and the numbers shown move.
+ * yei_nat_at(k): the preset at natural place k; yei_nat_pos(p): preset p's natural place (the same space 0..575) */
+#define YEI_NAT_N 24u
+static inline uint32_t yei_nat_init(uint32_t g) { return g == 4u ? 3u : g == 5u ? 4u : 0xFFu; }
+static inline uint16_t yei_nat_at(uint32_t k)
+{
+    uint32_t g = k / 64u, n = k % 64u, i = yei_nat_init(g);
+    if (i == 0xFFu || n < i || n >= YEI_NAT_N)
+        return (uint16_t)k;
+    return (uint16_t)(g * 64u + (n == YEI_NAT_N - 1u ? i : n + 1u));
+}
+static inline uint16_t yei_nat_pos(uint32_t p)
+{
+    uint32_t g = p / 64u, n = p % 64u, i = yei_nat_init(g);
+    if (i == 0xFFu || n < i || n >= YEI_NAT_N)
+        return (uint16_t)p;
+    return (uint16_t)(g * 64u + (n == i ? YEI_NAT_N - 1u : n - 1u));
+}
 #define YEI_STORE_MAX 128u               /* edited presets (user's versions) the store holds at most */
 
-/* save / reset results */
+/* save / reset results (> 0: YEI_LATER, quiet.c: a panel's save over a sound, in RAM, in the flash once it is quiet) */
 #define YEI_OK 0
 #define YEI_EFULL (-1)                   /* 128 user's versions already (save) */
 #define YEI_EFLASH (-2)                  /* a flash error, or no store on this build (nothing changed in RAM) */

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 /* Effects: per-track DIST and INSERT (1.5), then sends into three
- * shared buses (chorus, tempo delay, reverb). Mono buses, stereo dry mix. */
+ * shared buses (chorus, tempo delay, reverb). Mono sends, stereo dry mix and wet. */
 #define DLY_LEN 65536u           /* 1.49 s: 1/4 fits from 41 BPM, 1/4D from 61, 1/2 from 81 */
 #define CHO_LEN 2048u
 static int16_t dly_buf[DLY_LEN] __attribute__((section(".pool")));
@@ -19,6 +19,8 @@ typedef int32_t rv_t;
 #define RV_LIM 8388607
 #define RV_MUL(a, b, sh) ((int32_t)(((int64_t)(a) * (b)) >> (sh)))
 #define RV_RND(a, b, sh) ((int32_t)(((int64_t)(a) * (b) + (1 << ((sh) - 1))) >> (sh)))
+/* a floor, one up when below zero (Yei 0.6: a loop of floors holds an offset for ever: ROOM left -1 on the bus) */
+static inline int32_t RV_UP(int32_t m) { return m - (m >> 31); }
 static inline int32_t RV_TZ(int32_t a, int32_t b, uint32_t sh)
 {
     int64_t m = (int64_t)a * b;
@@ -30,6 +32,7 @@ typedef int16_t rv_t;
 #define RV_LIM 32767
 #define RV_MUL(a, b, sh) (((a) * (b)) >> (sh))
 #define RV_RND(a, b, sh) (((a) * (b) + (1 << ((sh) - 1))) >> (sh))
+#define RV_UP(m) (m)                    /* (as Felucca: bit for bit) */
 static inline int32_t RV_TZ(int32_t a, int32_t b, uint32_t sh)
 {
     int32_t m = a * b;
@@ -49,13 +52,23 @@ static struct {
     uint16_t comb_i[4], ap_i[2];
     int32_t comb_lp[4];
     uint8_t rtype;                       /* the reverb model running (G_RTYPE: 0 ROOM, 1 SPRING, 2 HALL) */
+    uint8_t rs_i;                        /* ROOM's side: its allpass's index (RS_AP) */
     uint16_t sp_w;                       /* SPRING: the loop's write index (SP_MASK) */
     int32_t sp_lp, sp_hp, sp_he, sp_size;   /* .. its loop low-pass, low cut (and its remainder), the loop
                                              * length (Q8, glides) */
     uint32_t sp_ph;                      /* .. the output tap's wobble */
+    /* a change of the model (rev_bus): */
+    int32_t rv_a, rv_in;                 /* what is off the old one's output, off the new one's send (Q16; 0: nothing) */
+    uint16_t rv_clr;                     /* the buffers being cleared: the samples done + 1 (0: not) */
+    int16_t rv_p[2];                     /* the SIZE and DAMP it ran with, kept while it fades out (rv_out) */
+    uint8_t rv_out;
 } fx;
+_Static_assert(G_RDAMP == G_RSIZE + 1, "rv_par");
+static __attribute__((noinline)) int32_t rv_par(uint32_t i) { return fx.rv_out ? fx.rv_p[i] : song.g[G_RSIZE + i]; }
+#define RV_SIZE rv_par(0)
+#define RV_DAMP rv_par(1)
 
-/* SPRING (G_RTYPE 1): one spring of a spring tank, mono like the other buses, in the ROOM's own buffers (no
+/* SPRING (G_RTYPE 1): one spring of a spring tank (its side: RS_AP, below), in the ROOM's own buffers (no
  * RAM of its own): the input and the loop's return -> a low cut (~110 Hz: a spring carries little bass) ->
  * SP_N stretched first-order allpasses, (a + z^-4) / (1 + a z^-4) (after Valimaki, Parker and Abel: below
  * fs / 8 = 5.5 kHz the group delay rises with frequency, the chirp; each pass round the loop adds more of
@@ -64,7 +77,8 @@ static struct {
  * (the first sound 15 .. 30 ms after the send: the tank's own pre-delay; a slow wobble of a sample or two
  * on it), plus a second, quieter pickup at three quarters (a shorter spring beside it: denser). SIZE sets
  * the loop's length (30 .. 60 ms) and its decay; DAMP the loop's low-pass. The allpasses' states: 4
- * samples each (int32), in rev_ap's memory. Changing the model fades the old one's block out and clears both buffers. */
+ * samples each (int32), in rev_ap's memory. Changing the model fades the old one out, then clears both buffers
+ * (rev_bus). */
 #define SP_LEN 4096u                     /* the loop's line in rev_comb (4937 samples) */
 #define SP_MASK (SP_LEN - 1u)
 #define SP_N 10u                         /* allpass stages */
@@ -111,35 +125,88 @@ static struct {                          /* HALL's state (in the pool: no .bss) 
                                           * last mid and side out (half rate) */
     int16_t g[HL_NL], sz;                /* the lines' gains / sqrt(7) (Q14), for SIZE sz - 1 (0: none yet) */
     uint32_t ph;                         /* the taps' drift */
-    uint8_t side;                        /* sd holds this block's stereo difference (HALL running) */
+    uint8_t side;                        /* sd holds this block's stereo difference (0: the buffers being cleared) */
     int32_t sd[CTL];                     /* the block's left minus right (mix_block: rev_side_mix) */
     int32_t bx[HL_NC], l[HL_NC], r[HL_NC];   /* the block at half the rate: the diffused send, left, right */
     rv_t y[HL_NL][HL_NC];                /* the lines' ends, then what goes back into them */
 } hl __attribute__((section(".pool")));
 #define rev_side (hl.sd)
 
+/* Yei 0.6: ROOM (AMBIENCE, STUDIO) and SPRING in stereo too, as HALL: the wet bus stays the mid it was (in mono nothing
+ * changes) and rev_side gets a second mix of the same echoes, so that each resonance and each frequency leans its own
+ * way: left / right correlation ~0.4. ROOM: the combs + + - - through a short allpass (RS_AP) of the
+ * side's own. SPRING: the loop's line at two more pickups (a second, slightly different spring): just past the far end,
+ * less just before three quarters. No RAM: the allpass lives in HALL's block of work (hl.y, which HALL writes before it
+ * reads), SPRING's side has no state */
+#define RS_AP 103u
+#define RS_K 26                          /* ROOM's side, 1/16 (the mid's allpasses, Freeverb's, give it 7 dB) */
+#define SP_W0 64u                        /* SPRING's pickups, samples past the far end / before three quarters */
+#define SP_W1 60u
+_Static_assert(RS_AP <= sizeof hl.y / sizeof hl.y[0][0] && RS_AP < 256u, "ROOM's side in HALL's work");
+
 /* DIST: low cut -> drive (1x..8x, exponential) -> asymmetric soft clip
  * (a little bias = even harmonics) -> tone low-pass that closes with drive ->
  * make-up gain (straight into tanh over the full band, it would sound like a
- * broken digital fuzz). State per part (track_t dist_*). */
-static void track_dist(track_t *t, int32_t *b, uint32_t n)
+ * broken digital fuzz). State per part (track_t dist_*).
+ * Yei 0.6 (audit: DRIVE 0 <-> 1 clicked x16 .. x90): dry and driven cross over in 5.8 ms when DRIVE leaves or reaches
+ * 0, its filters starting on the sound; any other jump of DRIVE (a CC, a preset) moves the drive, the tone and the
+ * make-up as LEVEL (tr_begin: a quarter of the way a block, sample by sample). While nothing moves: the loop as it was,
+ * bit for bit. After a silence (tr_on 0) the knob's value at once */
+#define DIST_SLOPE 128                                  /* Q15 a sample */
+static uint8_t tr_on[NTRK];                             /* 0: the part was silent (power-on): start at the targets
+                                                         * (tr_begin) */
+static struct { int32_t w, d; } dist_x[NTRK];           /* the driven share now (Q15), the DRIVE now (Q8) */
+static inline int32_t dist_g(int32_t d)                 /* DRIVE (Q8) -> the drive, Q20: 1x .. ~9x, gentle at first */
 {
-    int32_t d = t->p[P_DIST], i, g, k, mk, bias = 2400, b0;
+    return (4096 + ((d * d) >> 15)) * 256;
+}
+static __attribute__((noinline)) void track_dist(track_t *t, int32_t *b, uint32_t n)
+{
+    uint32_t j = (uint32_t)(t - trk) % NTRK, i;
+    int32_t d = t->p[P_DIST] * 256, tw = d ? 32768 : 0, w = dist_x[j].w, d0 = dist_x[j].d, d1, mv;
+    int32_t g, k, mk, dg = 0, dd = 0, bias = 2400, b0;
+    if (!tr_on[j])
+        w = tw, d0 = d;
+    if (!(w | tw)) {
+        dist_x[j].w = 0;
+        return;
+    }
+    if (!w) {                                           /* coming in: from the sound as it is */
+        t->dist_hp = 0;
+        t->dist_lp1 = t->dist_lp2 = clamp(b[0], -30000, 30000);
+        d0 = d;
+    }
     if (!d)
-        return;                                         /* states kept: switching on does not click */
-    g = 4096 + d * d * 2;                                /* Q12: 1x .. ~9x, gentle at first */
-    k = 32000 - d * 95;                                  /* tone: transparent at low drive .. ~3 kHz, Q15 */
-    mk = 30000 - d * 120;                                /* make-up */
+        d = d0;                                         /* going out: at the DRIVE it had */
+    d1 = d - d0 > -1024 && d - d0 < 1024 ? d : d0 + (d - d0) / 4;   /* the DRIVE at the block's end */
+    mv = w != tw || d1 != d0;
+    g = dist_g(d0);
+    k = 32000 * 256 - d0 * 95;                          /* tone: transparent at low drive .. ~3 kHz, Q23 */
+    mk = 30000 * 256 - d0 * 120;                        /* make-up, Q23 */
+    if (d1 != d0) {
+        dg = (dist_g(d1) - g) / (int32_t)n;             /* (n = 32: exact) */
+        dd = (d1 - d0) / (int32_t)n;                    /* (a rest under 32 / 256: made up by the next block's start) */
+    }
     b0 = softclip(bias);
-    for (i = 0; i < (int32_t)n; i++) {
+    for (i = 0; i < n; i++) {
         int32_t x = b[i], y;
         t->dist_hp += (x - t->dist_hp + 64) >> 7;           /* ~55 Hz low cut: keep the bass out of the clipper */
-        x = clamp(x - t->dist_hp, -230000, 230000);         /* (x >> 2) * g fits 32 bits; the clip is flat out there */
-        y = softclip((((x >> 2) * g) >> 10) + bias) - b0;   /* >> 2 first: no overflow for loud poly */
-        t->dist_lp1 += mulq15(y - t->dist_lp1, k);         /* two poles: tames the fizz */
-        t->dist_lp2 += mulq15(t->dist_lp1 - t->dist_lp2, k);
-        b[i] = mulq15(t->dist_lp2, mk);
+        y = clamp(x - t->dist_hp, -230000, 230000);         /* (y >> 2) * g fits 32 bits; the clip is flat out there */
+        y = softclip((((y >> 2) * (g >> 8)) >> 10) + bias) - b0;   /* >> 2 first: no overflow for loud poly */
+        t->dist_lp1 += mulq15(y - t->dist_lp1, k >> 8);    /* two poles: tames the fizz */
+        t->dist_lp2 += mulq15(t->dist_lp1 - t->dist_lp2, k >> 8);
+        y = mulq15(t->dist_lp2, mk >> 8);
+        if (mv) {
+            g += dg;
+            k -= dd * 95;
+            mk -= dd * 120;
+            w += clamp(tw - w, -DIST_SLOPE, DIST_SLOPE);
+            y = x + mulq16(y - x, (uint32_t)w << 1);
+        }
+        b[i] = y;
     }
+    dist_x[j].w = w;
+    dist_x[j].d = d1;
 }
 
 /* master: peak limiter in front of the soft clipper. Fast attack (~0.1 ms),
@@ -147,6 +214,10 @@ static void track_dist(track_t *t, int32_t *b, uint32_t n)
  * get quieter instead of crushed. */
 #define LIM_T 18000
 static int32_t lim_env = LIM_T;
+#if FELUCCA_JUNO
+static volatile int32_t lim_top;        /* Yei 0.6: the highest lim_env has risen to since the screen last took it (its LIM
+                                         * readout, jr106.c jr_lim_poll): the limiter's lowest gain, LIM_T / lim_top */
+#endif
 /* MENU > USB LEVEL FIXED (for #42: record over USB with the speaker turned down): the mix goes to master_out at the
  * full MASTER level, USB audio takes that (audio.c uac_tap), and only then does MASTER scale what the DAC gets
  * (usb_fixed_dac). MASTER (0, the default): MASTER before master_out, as always (USB follows the knob) */
@@ -213,25 +284,62 @@ static inline int32_t spk_bass(int32_t m)
     return sb_hl + (sb_hl >> 1);      /* x1.5 (#180: x3 peaked at 1.5 .. 3.5 x a full-scale kick, the limiter */
 }                                     /* pulled the mix down up to 16 dB on each hit and the buzz took over) */
 
+/* SPEAKER EQ changed while it sounds (0.6.6; LIVEnPERF 2.5's out_fade): at once it was a step of the output, up to the
+ * lows' whole peak. Each EQ fades in and out over LC_XF samples (~12 ms), LOWCUT <-> BASS+ through FLAT, and starts from
+ * rest. lc_on the one running, lc_w its share (-1: power-on, there at once); at rest the same samples */
+#define LC_XF_LOG2 9u
+#define LC_XF (1 << LC_XF_LOG2)
+static uint8_t lc_on;
+static int32_t lc_w = -1;
+static __attribute__((noinline)) void lc_fade(uint32_t want)     /* a sample of it */
+{
+    if (lc_w < 0) {
+        lc_on = (uint8_t)want;
+        lc_w = want ? LC_XF : 0;
+    } else if (lc_on == want) {
+        lc_w += want ? 1 : -lc_w;
+    } else if (lc_w > 0) {
+        lc_w--;
+    } else {
+        lc_on = (uint8_t)want;
+        lc_l1 = lc_l2 = lc_r1 = lc_r2 = 0;
+        lce[0] = lce[1] = lce[2] = lce[3] = 0;
+        sb_lp1 = sb_lp2 = sb_lp3 = sb_lp4 = sb_env = sb_h1 = sb_h2 = sb_hl = 0;
+    }
+}
+static __attribute__((noinline)) int32_t lc_mix(int32_t dry, int32_t x)
+{
+    return dry + (int32_t)(((int64_t)(x - dry) * lc_w) >> LC_XF_LOG2);
+}
+
 static inline void master_out(int32_t *l, int32_t *r)
 {
     int32_t al, ar, a;
     *l = dc_block(*l, &dc_l, &dce_l);
     *r = dc_block(*r, &dc_r, &dce_r);
-    if (fx_lowcut) {                  /* two one-pole high-passes, error feedback as dc_block (the */
-        uint32_t sh = fx_lowcut == 2u ? 5u : 6u;    /* rounded step stopped at |x - lc| < 32: an offset) */
-        int32_t b = fx_lowcut == 2u ? spk_bass((*l + *r) >> 1) : 0;
+    a = fx_lowcut;
+    if (lc_on != a || lc_w != (a ? LC_XF : 0))
+        lc_fade((uint32_t)a);
+    if (lc_on) {                      /* two one-pole high-passes, error feedback as dc_block (the */
+        uint32_t sh = lc_on == 2u ? 5u : 6u;        /* rounded step stopped at |x - lc| < 32: an offset) */
+        int32_t b = lc_on == 2u ? spk_bass((*l + *r) >> 1) : 0, dl = *l, dr = *r;
         *l = lowcut1(*l, &lc_l1, &lce[0], sh);
         *l = lowcut1(*l, &lc_l2, &lce[1], sh) + b;
         *r = lowcut1(*r, &lc_r1, &lce[2], sh);
         *r = lowcut1(*r, &lc_r2, &lce[3], sh) + b;
+        if (lc_w < LC_XF)
+            *l = lc_mix(dl, *l), *r = lc_mix(dr, *r);
     }
     al = *l < 0 ? -*l : *l;
     ar = *r < 0 ? -*r : *r;
     a = al > ar ? al : ar;
-    if (a > lim_env)
+    if (a > lim_env) {
         lim_env += (a - lim_env) >> 2;
-    else if (lim_env > LIM_T)
+#if FELUCCA_JUNO
+        if (lim_env > lim_top)            /* (only while it rises: nothing on the other samples) */
+            lim_top = lim_env;
+#endif
+    } else if (lim_env > LIM_T)
         lim_env -= ((lim_env - LIM_T) >> 12) + 1;
     if (lim_env > LIM_T) {
         int32_t g = (int32_t)(((uint32_t)LIM_T << 15) / (uint32_t)lim_env);   /* < 32768 */
@@ -268,23 +376,33 @@ static uint32_t delay_samples(void)
     return s < 16u ? 16u : s >= DLY_LEN ? DLY_LEN - 1u : s;
 }
 
-/* ROOM (G_RTYPE 0): 4 damped combs + 2 allpasses (Freeverb-like, mono), added to out */
+/* ROOM (G_RTYPE 0): 4 damped combs + 2 allpasses (Freeverb-like), added to out; the side in rev_side (RS_AP) */
 static __attribute__((noinline)) void rev_room(const int32_t *rev_in, int32_t *out, uint32_t n)
 {
-    uint32_t i, k;
-    int32_t size = 25000 + song.g[G_RSIZE] * 50, damp = 32767 - song.g[G_RDAMP] * 200;
+    uint32_t i, k, j = fx.rs_i;
+    int32_t size = 25000 + RV_SIZE * 50, damp = 32767 - RV_DAMP * 200;
+    rv_t *q = hl.y[0];
+    hl.side = 1;
     for (i = 0; i < n; i++) {
-        int32_t a = 0;
+        int32_t a = 0, d = 0;
         rv_t *c = rev_comb;
         int32_t in = mulq15(rev_in[i], 2580) * RV_G;    /* 1/8 at -4 dB: level as before the allpass fix */
         for (k = 0; k < 4u; k++) {
             int32_t o = c[fx.comb_i[k]];
-            fx.comb_lp[k] = o + RV_MUL(fx.comb_lp[k] - o, 32767 - damp, 15);
-            c[fx.comb_i[k]] = (rv_t)RV_CLAMP(in + RV_MUL(fx.comb_lp[k], size, 15));
+            fx.comb_lp[k] = o + RV_UP(RV_MUL(fx.comb_lp[k] - o, 32767 - damp, 15));
+            c[fx.comb_i[k]] = (rv_t)RV_CLAMP(in + RV_UP(RV_MUL(fx.comb_lp[k], size, 15)));
             if (++fx.comb_i[k] >= REV_COMB[k])
                 fx.comb_i[k] = 0;
             a += o;
+            if (k == 1u)
+                d = 2 * a;
             c += REV_COMB[k];
+        }
+        {                                               /* the side: d - a = the combs + + - - */
+            int32_t o = q[j], v = d - a + (o >> 1);
+            q[j] = (rv_t)(RV_G > 1 ? v : RV_CLAMP(v));   /* (32 bits: it fits) */
+            rev_side[i] = (o - (v >> 1)) * RS_K / (16 * RV_G);
+            j = j + 1u < RS_AP ? j + 1u : 0u;
         }
         c = rev_ap;
         for (k = 0; k < 2u; k++) {
@@ -298,14 +416,15 @@ static __attribute__((noinline)) void rev_room(const int32_t *rev_in, int32_t *o
         }
         out[i] += a / RV_G;
     }
+    fx.rs_i = (uint8_t)j;
 }
 
 /* SPRING (see the top), added to out */
 static __attribute__((noinline)) void rev_spring(const int32_t *rev_in, int32_t *out, uint32_t n)
 {
-    uint32_t i, k, s = (uint32_t)song.g[G_RSIZE];
+    uint32_t i, k, s = (uint32_t)RV_SIZE;
     int32_t g = 19661 + (int32_t)s * 85;                /* the loop's gain: 0.6 .. 0.93 */
-    int32_t kl = 26000 - song.g[G_RDAMP] * 160;         /* its low-pass: ~9 kHz .. ~1.3 kHz */
+    int32_t kl = 26000 - RV_DAMP * 160;                 /* its low-pass: ~9 kHz .. ~1.3 kHz */
     int32_t len = (int32_t)(1323u + ((s * 1323u) >> 7)) << 8, L, L2, L3, f, w;
     rv_t *ln = rev_comb;
     int32_t *ap = rev_u.sp;
@@ -318,6 +437,7 @@ static __attribute__((noinline)) void rev_spring(const int32_t *rev_in, int32_t 
     L2 = w >> 8;
     f = w & 255;
     L3 = (L * 3) >> 2;
+    hl.side = 1;
     for (i = 0; i < n; i++) {
         uint32_t wp = fx.sp_w, j = (wp & 3u) * (SP_N + 1u);
         int32_t x = mulq15(rev_in[i], 2580) * RV_G, r = ln[(wp - (uint32_t)L) & SP_MASK], p, o;
@@ -339,6 +459,7 @@ static __attribute__((noinline)) void rev_spring(const int32_t *rev_in, int32_t 
         }
         ln[wp & SP_MASK] = (rv_t)RV_CLAMP(x);
         fx.sp_w = (uint16_t)(wp + 1u);
+        rev_side[i] = (ln[(wp - (uint32_t)(L >> 1) - SP_W0) & SP_MASK] - ln[(wp - (uint32_t)L3 + SP_W1) & SP_MASK]) * 2 / RV_G;
         out[i] += ((t0 + RV_MUL(t1 - t0, f, 8)) * 4 + ln[(wp - (uint32_t)L3) & SP_MASK] * 2) / RV_G;
     }
 }
@@ -440,11 +561,12 @@ static __attribute__((noinline)) void rev_hall(const int32_t *rev_in, int32_t *o
 {
     rv_t *b = rev_comb, *a = rev_ap;
     uint32_t i, k, s, m, d;
-    int32_t kd = HL_KD(song.g[G_RDAMP]);
+    int32_t kd = HL_KD(RV_DAMP), sz = RV_SIZE;
     int32_t xp = hl.x, hp = hl.hp, he = hl.he, mp = hl.m, sp = hl.s;
     (void)n;
-    if (hl.sz != song.g[G_RSIZE] + 1)
-        hall_gains(song.g[G_RSIZE]);
+    if (hl.sz != sz + 1)                                /* (Yei 0.6: SIZE glides, PLATE <-> CATHEDRAL; from
+                                                         * silence at once) */
+        hall_gains(hl.sz ? hl.sz - 1 + clamp(sz + 1 - hl.sz, -1, 1) : sz);
     for (i = 0; i < HL_NC; i++) {
         int32_t x = (xp + 2 * rev_in[2u * i] + rev_in[2u * i + 1u]) >> 2, v;   /* every other sample, 1 2 1 */
         xp = rev_in[2u * i + 1u];
@@ -524,21 +646,36 @@ static __attribute__((noinline)) void rev_hall(const int32_t *rev_in, int32_t *o
     hl.side = 1;
 }
 
-/* the reverb's buffers and states to silence (the model changed) */
-static void rev_clear(void)
+/* the reverb's buffers and states to silence (the model changed), RV_CLR samples a call: 0 once it is all done */
+#define RV_CLR 1024u
+#define RV_NCOMB (sizeof rev_comb / sizeof rev_comb[0])
+#define RV_NBUF (RV_NCOMB + sizeof rev_u.ap / sizeof rev_u.ap[0])   /* (rev_ap: odd, the int32 view misses one) */
+static __attribute__((noinline)) uint32_t rev_clear_part(uint32_t p)
 {
-    uint32_t i;
-    for (i = 0; i < sizeof rev_comb / sizeof rev_comb[0]; i++)
-        rev_comb[i] = 0;
-    for (i = 0; i < sizeof rev_u.ap / sizeof rev_u.ap[0]; i++)   /* (int16: 997 of them, an odd count the int32 view
-                                                                 * misses one of) */
-        rev_u.ap[i] = 0;
+    uint32_t e = p + RV_CLR < RV_NBUF ? p + RV_CLR : RV_NBUF, i;
+    rv_t *q = hl.y[0];
+    for (; p < e; p++)
+        if (p < RV_NCOMB)
+            rev_comb[p] = 0;
+        else
+            rev_ap[p - RV_NCOMB] = 0;
+    if (p < RV_NBUF)
+        return p;
     for (i = 0; i < 4u; i++)
         fx.comb_lp[i] = 0;
     for (i = 0; i < HL_NL; i++)
         hl.lp[i] = hl.le[i] = 0;
     fx.sp_lp = fx.sp_hp = fx.sp_he = 0;
-    hl.x = hl.m = hl.s = hl.hp = hl.he = 0;
+    hl.x = hl.m = hl.s = hl.hp = hl.he = hl.sz = 0;
+    for (i = 0; i < RS_AP; i++)
+        q[i] = 0;                                       /* (ROOM's side) */
+    return 0;
+}
+static __attribute__((unused)) void rev_clear(void)     /* all at once (the tests) */
+{
+    uint32_t p = 0;
+    while ((p = rev_clear_part(p)) != 0)
+        ;
 }
 
 #if FELUCCA_CPU2
@@ -569,26 +706,69 @@ static int32_t part_buf[CTL];                            /* a part's block (mix_
 #define SM1_b part_buf
 #endif
 
-/* the model changed (to rt): the old one's block fades out (HALL's stereo difference with it), its buffers are
- * cleared, the new one starts from silence */
-static __attribute__((noinline)) void rev_switch(const int32_t *rev_in, int32_t *wet, uint32_t n, int32_t rt)
+/* the reverb bus: the model running, added to wet. Yei 0.6 (audit: REV TYPE cut the old tail in 0.7 ms and cleared
+ * 6 K samples in one block): when the model changes, the old one goes on, its send and its SIZE / DAMP too, and fades
+ * out over 60 ms (turned back to it meanwhile: it comes back up); then the buffers, which they share, are cleared a
+ * part a block (4.4 ms), and the new one starts from silence, its send coming in over 12 ms (a chord held does not hit
+ * it as a step). in: this block's send (a copy: scaled here) */
+#define RV_FADE 24                                      /* Q16 a sample: 62 ms */
+#define RV_IN 128                                       /* 11.6 ms */
+static void rev_run(const int32_t *in, int32_t *out, uint32_t n)
 {
-    int32_t *t = part_buf, g = 65536, d = 65536 / (int32_t)n;
-    uint32_t i;
-    for (i = 0; i < n; i++)
-        t[i] = 0;
     if (fx.rtype == 2u)
-        rev_hall(rev_in, t, n);
+        rev_hall(in, out, n);
     else if (fx.rtype)
-        rev_spring(rev_in, t, n);
+        rev_spring(in, out, n);
     else
-        rev_room(rev_in, t, n);
-    for (i = 0; i < n; i++, g -= d) {
-        wet[i] += mulq16(t[i], (uint32_t)g);
-        rev_side[i] = mulq16(rev_side[i], (uint32_t)g);   /* (HALL only: hl.side set) */
+        rev_room(in, out, n);
+}
+static __attribute__((noinline)) void rev_bus(int32_t *in, int32_t *wet, uint32_t n)
+{
+    int32_t rt = song.g[G_RTYPE], *t = part_buf, a = fx.rv_a, sig = 0;
+    uint32_t i;
+    rt = rt == 1 || rt == 2 ? rt : 0;
+    hl.side = 0;
+    if (fx.rv_clr) {                                    /* the old one is out: its buffers */
+        fx.rv_clr = (uint16_t)rev_clear_part(fx.rv_clr - 1u);
+        if (fx.rv_clr) {
+            fx.rv_clr++;
+            return;
+        }
+        fx.rtype = (uint8_t)rt;
+        fx.rv_out = 0;
+        fx.rv_a = 0;
+        fx.rv_in = 65536;
+        return;
     }
-    rev_clear();
-    fx.rtype = (uint8_t)rt;
+    fx.rv_out = rt != fx.rtype;
+    if (!fx.rv_out) {
+        fx.rv_p[0] = song.g[G_RSIZE];
+        fx.rv_p[1] = song.g[G_RDAMP];
+    }
+    if (fx.rv_in)
+        for (i = 0; i < n; i++) {
+            fx.rv_in -= fx.rv_in > RV_IN ? RV_IN : fx.rv_in;
+            in[i] -= mulq16(in[i], (uint32_t)fx.rv_in);
+        }
+    if (!(fx.rv_out | a)) {
+        rev_run(in, wet, n);
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        t[i] = 0;
+        sig |= in[i];
+    }
+    rev_run(in, t, n);
+    for (i = 0; i < n; i++) {
+        a = clamp(a + (fx.rv_out ? RV_FADE : -RV_FADE), 0, 65536);
+        sig |= t[i];
+        wet[i] += t[i] - mulq16(t[i], (uint32_t)a);
+        sig |= rev_side[i];
+        rev_side[i] -= mulq16(rev_side[i], (uint32_t)a);
+    }
+    fx.rv_a = a;
+    if (fx.rv_out && (a == 65536 || !sig))              /* (or nothing sounding: no need to wait) */
+        fx.rv_clr = 1;
 }
 
 /* process the three buses for one block; sends in, wet stereo-equal out */
@@ -601,92 +781,146 @@ static __attribute__((noinline)) void rev_switch(const int32_t *rev_in, int32_t 
  *   ANALOG     one line as a bucket brigade: darker each pass, a slow wobble on its time, a soft clip in the loop
  * Each type has its feedback fixed (as the System-8: TYPE, TIME, LEVEL). TIME 0..127: 20 ms .. 1.4 s (exponential);
  * it glides to a new value (a tape's pitch bend, no click). The lines in 16 bits hold the send x 2 (12 dB over
- * Felucca's: the Juno's sends are quiet), soft-kneed above 24000. jdly_side: the left minus right half, which mix_block
- * adds to the left and takes from the right (as HALL's rev_side) */
+ * Felucca's: the Juno's sends are quiet); above 24000 at 1/16 (jd_pack: Yei 0.6, audit: a 4-note chord
+ * went flat at +-32767; now there is room for +-122000, 14 dB over it, then a soft limit). jdly_side: the left minus
+ * right half, which mix_block adds to the left and takes from the right (as HALL's rev_side).
+ * Another TYPE (Yei 0.6, audit: it cut the echoes in a sample and cleared 64 K samples in the audio block): the old
+ * one goes on, its input too, and fades out over 31 ms (turned back meanwhile: it comes back up), then the new one
+ * starts: nothing is cleared, what was written before the change reads as silence (jd.old), its input coming in over
+ * 12 ms */
 static const int16_t JD_FB[4] = {13107, 14746, 13107, 17039};   /* 0.40, 0.45, 0.40, 0.52 */
 static const int16_t JD_LP[4] = {20000, 18000, 20000, 7000};    /* the feedback's low-pass, Q15 (~6 kHz .. ~1.2 kHz) */
 static int32_t jdly_side[CTL];
 static uint8_t jdly_on;                                 /* jdly_side holds this block's (a stereo type ran) */
-static struct { int32_t t, lp[2], ph; uint8_t type; } jd;   /* t: the time (Q8 samples, gliding); ph: ANALOG's wobble */
+static struct {
+    int32_t t, lp[2];                                   /* the time (Q8 samples, gliding), the feedback's low-passes */
+    uint32_t ph;                                        /* ANALOG's wobble */
+    uint32_t old;                                       /* DLY_LEN less the samples written since the type started: a
+                                                         * read further back is the line before it (0: none) */
+    int32_t a, in;                                      /* what is off the output (a change), off the input (Q16) */
+    uint8_t type;
+} jd;
+#define JD_FADE 48                                      /* Q16 a sample: 31 ms */
+#define JD_IN 128                                       /* 11.6 ms */
 static uint32_t jd_samples(int32_t v)                   /* TIME 0..127 -> samples: 882 x 70^(v / 127) */
 {
     static const uint16_t T8[9] = {882, 1499, 2548, 4331, 7362, 12512, 21265, 36143, 61428};   /* 882 x 70^(k / 8) */
     int32_t x = clamp(v, 0, 127) * 8, i = x / 127, f = ((x % 127) << 8) / 127;
     return i >= 8 ? 61428u : (uint32_t)(T8[i] + (((T8[i + 1] - T8[i]) * f) >> 8));
 }
-static inline int32_t jd_read(uint32_t base, uint32_t mask, uint32_t w, int32_t t)   /* a line, t (Q8) behind w */
+/* above 24000 (rare: a loud chord), 1/16 of it into the line, and back; at most 24000 + (98304 + 15794) / 16 */
+static __attribute__((noinline)) int32_t jd_pack(int32_t x)
+{
+    int32_t a = 24000 + (soft_knee((x < 0 ? -x : x) - 24000, 98304) >> 4);
+    return x < 0 ? -a : a;
+}
+static __attribute__((noinline)) int32_t jd_unpack(int32_t y)
+{
+    return y > 0 ? 24000 + (y - 24000) * 16 : -24000 + (y + 24000) * 16;
+}
+static inline int32_t jd_load(int32_t y) { return (uint32_t)(y + 24000) <= 48000u ? y : jd_unpack(y); }
+static inline int16_t jd_store(int32_t x) { return (int16_t)((uint32_t)(x + 24000) <= 48000u ? x : jd_pack(x)); }
+/* a line, t (Q8) behind w */
+static inline int32_t jd_read(const int16_t *l, uint32_t mask, uint32_t w, int32_t t, uint32_t old)
 {
     uint32_t d = (uint32_t)t >> 8;
-    int32_t f = t & 255, a = dly_buf[base + ((w - d) & mask)], b = dly_buf[base + ((w - d - 1u) & mask)];
+    int32_t f = t & 255, a, b;
+    if (d + old >= DLY_LEN)
+        return 0;                                       /* (written before the type started) */
+    a = jd_load(l[(w - d) & mask]);
+    b = jd_load(l[(w - d - 1u) & mask]);
     return a + (((b - a) * f) >> 8);
-}
-static inline int16_t jd_store(int32_t x)
-{
-    return (int16_t)clamp(soft_knee(x, 24000), -32767, 32767);
 }
 static __attribute__((noinline)) void jr_delay(const int32_t *dly_in, int32_t *wet, uint32_t n)
 {
-    uint32_t i, ty = (uint32_t)clamp(song.g[G_JDTYPE], 0, 3), two = ty == 1u || ty == 2u;
-    uint32_t mask = two ? 32767u : 65535u;
-    int32_t target = (int32_t)jd_samples(song.g[G_JDTIME]) << 8, fb = JD_FB[ty], kl = JD_LP[ty];
+    uint32_t i, nt = (uint32_t)clamp(song.g[G_JDTYPE], 0, 3), ty, two, mask, w = fx.dly_w, old, chg;
+    int32_t target, fb, kl, lp0, lp1, sig = 0;
+    if (nt != jd.type && jd.a >= 65536) {               /* another type, the old one faded out: from silence */
+        jd.lp[0] = jd.lp[1] = jd.t = jd.a = 0;
+        jd.old = DLY_LEN;
+        jd.in = 65536;
+        jd.type = (uint8_t)nt;
+    }
+    ty = jd.type;
+    chg = nt != ty;
+    two = ty == 1u || ty == 2u;
+    mask = two ? 32767u : 65535u;
+    target = (int32_t)jd_samples(song.g[G_JDTIME]) << 8, fb = JD_FB[ty] * 2, kl = JD_LP[ty] * 2;
     if (two && target > (32700 << 8))
         target = 32700 << 8;
-    if (ty != jd.type) {                                /* another type: the lines start from silence */
-        for (i = 0; i < DLY_LEN; i++)
-            dly_buf[i] = 0;
-        jd.lp[0] = jd.lp[1] = 0;
-        jd.type = (uint8_t)ty;
-        jd.t = target;
-    }
     if (!jd.t)
         jd.t = target;
     jdly_on = (uint8_t)two;
-    for (i = 0; i < n; i++) {
-        uint32_t w = fx.dly_w;
-        int32_t x = dly_in[i] << 1, a, b, t;
+    old = jd.old, lp0 = jd.lp[0], lp1 = jd.lp[1];
+    for (i = 0; i < n; i++, w++) {                      /* (mulq16 by 2 k: mulq15's product, loud lines fit it) */
+        int32_t x = dly_in[i] * 2, a, b, t, y, z = 0;
+        if (jd.in) {
+            jd.in -= JD_IN;
+            x -= mulq16(x, (uint32_t)jd.in);
+        }
         jd.t += clamp(target - jd.t, -64, 64);          /* the glide: at most 1/4 sample a sample */
         t = jd.t;
         if (ty == 3u) {                                 /* ANALOG: the wobble, +-0.6 ms at 0.6 Hz */
-            jd.ph += 58434;
-            t += (osc_sine((uint32_t)jd.ph << 0) * 27) >> 7;
+            jd.ph += 58434u;
+            t += (osc_sine(jd.ph) * 27) >> 7;
         }
         t = clamp(t, 16 << 8, (int32_t)(mask - 2u) << 8);
-        if (!two) {
-            a = jd_read(0, mask, w, t);
-            jd.lp[0] += mulq15(a - jd.lp[0], kl);
-            b = mulq15(jd.lp[0], fb);
-            if (ty == 3u)
-                b = softclip(b);                        /* the BBD's loop: it saturates softly */
-            dly_buf[w & mask] = jd_store(x + b);
-            wet[i] += mulq15(ty == 3u ? jd.lp[0] : a, 13926);   /* x 0.85 (the line holds x 2) */
-        } else {
-            int32_t tr = ty == 2u ? (t * 3) >> 2 : t;   /* STEREO: the right at 3/4 */
-            a = jd_read(0, mask, w, t);                 /* the left line's end */
-            b = jd_read(32768u, mask, w, tr);           /* the right's */
-            jd.lp[0] += mulq15(a - jd.lp[0], kl);
-            jd.lp[1] += mulq15(b - jd.lp[1], kl);
-            if (ty == 1u) {                             /* PING-PONG: the input into the left; each into the other */
-                dly_buf[w & mask] = jd_store(x + mulq15(jd.lp[1], fb));
-                dly_buf[32768u + (w & mask)] = jd_store(mulq15(jd.lp[0], fb));
-            } else {
-                dly_buf[w & mask] = jd_store(x + mulq15(jd.lp[0], fb));
-                dly_buf[32768u + (w & mask)] = jd_store(x + mulq15(jd.lp[1], fb));
-            }
-            wet[i] += mulq15(a + b, 6963);              /* the mid: (l + r) / 2 x 0.85 / 2 */
-            jdly_side[i] = mulq15(a - b, 6963);         /* the side */
+        a = jd_read(dly_buf, mask, w, t, old);          /* the line's end (the left's) */
+        lp0 += mulq16(a - lp0, (uint32_t)kl);
+        if (two) {
+            b = jd_read(dly_buf + 32768, mask, w, ty == 2u ? (t * 3) >> 2 : t, old);   /* the right's; STEREO: at 3/4 */
+            lp1 += mulq16(b - lp1, (uint32_t)kl);
+            y = mulq15(a + b, 6963);                    /* the mid: (l + r) / 2 x 0.85 / 2 */
+            z = mulq15(a - b, 6963);                    /* the side */
+            /* PING-PONG: the input into the left; each into the other */
+            dly_buf[32768u + (w & mask)] = jd_store((ty == 1u ? 0 : x) + mulq16(ty == 1u ? lp0 : lp1, (uint32_t)fb));
+        } else
+            y = mulq15(ty == 3u ? lp0 : a, 13926);      /* x 0.85 (the line holds x 2) */
+        b = mulq16(ty == 1u ? lp1 : lp0, (uint32_t)fb);
+        if (ty == 3u)
+            b = softclip(b);                            /* the BBD's loop: it saturates softly */
+        dly_buf[w & mask] = jd_store(x + b);
+        old -= old != 0u;
+        if (chg | (uint32_t)jd.a) {                     /* a change of type: the old one fading (or coming back up) */
+            sig |= x | y | z;
+            jd.a = clamp(jd.a + (chg ? JD_FADE : -JD_FADE), 0, 65536);
+            y -= mulq16(y, (uint32_t)jd.a);
+            z -= mulq16(z, (uint32_t)jd.a);
         }
-        fx.dly_w = w + 1u;
+        wet[i] += y;
+        if (two)
+            jdly_side[i] = z;
     }
+    fx.dly_w = w;
+    jd.old = old, jd.lp[0] = lp0, jd.lp[1] = lp1;
+    if (chg && !sig)
+        jd.a = 65536;                                   /* (nothing sounds: no need to wait) */
 }
 #endif
 
+/* the chorus line read r (Q8 samples) behind its next write, between two samples */
+static inline int32_t cho_tap(int32_t r)
+{
+    uint32_t ri = (uint32_t)r >> 8;
+    int32_t f = r & 255, c0 = cho_buf[(fx.cho_w - ri) & (CHO_LEN - 1u)];
+    int32_t c1 = cho_buf[(fx.cho_w - ri - 1u) & (CHO_LEN - 1u)];
+    return c0 + (((c1 - c0) * f) >> 8);
+}
+#if FELUCCA_JUNO && !defined(YEI_CHO_MONO)   /* (YEI_CHO_MONO: tests/yei_velo_test.c, the chorus as 0.1.1) */
+static int32_t cho_side[CTL];                           /* (Yei) the chorus bus's left minus right half */
+#endif
+
+/* the most the reverb takes (audit: the parts' sends summed, REV THROW, went past what its 32-bit products hold): over
+ * three parts' full sends; one part's (65540 at most) never reaches it */
+#define RV_INMAX 165000
 static void fx_buses(const int32_t *cho_in, const int32_t *dly_in, const int32_t *rev_in, int32_t *wet,
                      uint32_t n)
 {
     uint32_t i, dl = delay_samples();
     int32_t fb = song.g[G_DFDBK] * 230, col = 2000 + song.g[G_DCOLOR] * 240;
     int32_t dmix = song.g[G_DMIX] * 258;
-    int32_t cdepth = song.g[G_CDEPTH] * 6, rt;
+    int32_t cdepth = song.g[G_CDEPTH] * 6;
+    static int32_t rin[CTL];                            /* the reverb's send, clamped (rev_bus) */
     uint32_t cinc = LFO_INC[song.g[G_CRATE] & 127] / CTL;
     if (pf.ew1 && fb < THR_FB)
         fb += mulq16(THR_FB - fb, (uint32_t)pf.ew1 << 1);   /* ECHO THROW (perform.c): more feedback while held, 0.7
@@ -696,6 +930,7 @@ static void fx_buses(const int32_t *cho_in, const int32_t *dly_in, const int32_t
 #endif
     for (i = 0; i < n; i++) {
         int32_t y = 0, r;
+        rin[i] = clamp(rev_in[i], -RV_INMAX, RV_INMAX);
 #if !FELUCCA_JUNO
         int32_t x;
 #endif
@@ -703,12 +938,15 @@ static void fx_buses(const int32_t *cho_in, const int32_t *dly_in, const int32_t
         cho_buf[fx.cho_w & (CHO_LEN - 1u)] = (int16_t)clamp(cho_in[i] >> 1, -32768, 32767);
         fx.cho_ph += cinc;
         r = (400 << 8) + ((osc_sine(fx.cho_ph) + 32768) * cdepth >> 8);   /* Q8 delay: read between samples */
-        {
-            uint32_t ri = (uint32_t)r >> 8;
-            int32_t f = r & 255, c0 = cho_buf[(fx.cho_w - ri) & (CHO_LEN - 1u)];
-            int32_t c1 = cho_buf[(fx.cho_w - ri - 1u) & (CHO_LEN - 1u)];
-            y += (c0 + (((c1 - c0) * f) >> 8)) << 1;
+#if FELUCCA_JUNO && !defined(YEI_CHO_MONO)
+        {                                               /* (Yei 0.3.1, JJ) stereo: the left tap and a right one with */
+            int32_t a = cho_tap(r), b = cho_tap((400 << 8) + ((osc_sine(fx.cho_ph + 0x80000000u) + 32768) * cdepth >> 8));
+            y += a + b;                                 /* its LFO opposite: their mean to both, half their */
+            cho_side[i] = a - b;                        /* difference to the left and from the right (mix_block) */
         }
+#else
+        y += cho_tap(r) << 1;
+#endif
         fx.cho_w++;
 #if !FELUCCA_JUNO
         /* delay with a low-passed feedback */
@@ -724,20 +962,10 @@ static void fx_buses(const int32_t *cho_in, const int32_t *dly_in, const int32_t
 #if FELUCCA_JUNO
     jr_delay(dly_in, wet, n);                           /* Jr-106: its own delay (above) */
 #endif
-    rt = song.g[G_RTYPE];
-    rt = rt == 1 || rt == 2 ? rt : 0;
-    hl.side = 0;
-    if (rt != fx.rtype)
-        rev_switch(rev_in, wet, n, rt);
-    else if (rt == 2)
-        rev_hall(rev_in, wet, n);
-    else if (rt)
-        rev_spring(rev_in, wet, n);
-    else
-        rev_room(rev_in, wet, n);
+    rev_bus(rin, wet, n);
 }
 
-/* after the buses: HALL's stereo difference to the left and from the right of the dry mix (the wet bus adds the
+/* after the buses: the reverb's stereo difference to the left and from the right of the dry mix (the wet bus adds the
  * same to both) */
 static __attribute__((noinline)) void rev_side_mix(int32_t *l, int32_t *r, uint32_t n)
 {
@@ -765,11 +993,12 @@ static __attribute__((noinline)) void rev_side_mix(int32_t *l, int32_t *r, uint3
  * The swept ones are the pedals': their wet is (dry + swept) / 2, the notches need both, so MIX 100 % is the whole
  * effect and less a lighter one. MIX (P_IMIX) blends dry and wet linearly; MIX 0 or TYPE OFF: the track bit for bit
  * as before (nothing runs). MIX glides (2.9 ms, SL_SLOPE); a TYPE change fades the old one out, clears the state,
- * fades the new one in; so does a start from MIX 0 (no stale line or filter). With SPREAD (mix_spread) the insert
- * takes the mono sum b, as DIST does; the side passes it by.
+ * fades the new one in; so does a start from MIX 0 (no stale line or filter). FLANG and CHOR coming in over a sound
+ * first fill their line, dry (5.8 ms, the input ramped into it): the swept copy came in as a step (Yei 0.6). With
+ * SPREAD (mix_spread) the insert takes the mono sum b, as DIST does; the side passes it by.
  * Order: DIST -> INSERT -> SLICER: the insert colours the sound as DIST does; the SLICER's gate (and its STUT
  * recordings) comes after, so its edges stay sharp (no flanger feedback or phaser ringing smears them) and a STUT
- * repeats the processed sound. State in the pool, per track (ins[], 580 B each); noinline, its own loops: the audio
+ * repeats the processed sound. State in the pool, per track (ins[], 588 B each); noinline, its own loops: the audio
  * ISR's inlined path gains one test per part (track_t ins_run) */
 enum { IT_OFF, IT_SOFT, IT_HARD, IT_FOLD, IT_FUZZ, IT_CRUSH, IT_PHASER, IT_FLANGER, IT_CHORUS, IT_N };
 #define IL_LEN 256u                     /* FLANG / CHOR: the line, samples (a power of 2: masked) */
@@ -779,7 +1008,11 @@ typedef struct {
     uint8_t type;                       /* the type running */
     uint8_t cnt;                        /* CRUSH: samples left of the held one */
     uint16_t wp;                        /* FLANG / CHOR: the line's next write */
+    uint16_t fill;                      /* .. samples to write before it is heard (a start on a sounding part) */
+    int16_t v[3];                       /* A B C as it plays them: a type fading out keeps its own (Yei 0.6) */
     uint32_t ph;                        /* the sweep's phase */
+    int32_t dep;                        /* FLANG / CHOR: DEPTH now, Q12: it glides to v[1] */
+    /* from here on: the sound it holds (part_rest) */
     int32_t hp, lp1, lp2, dc, hold;     /* low cut (Q8), the two low-passes, DC blocker (Q8), CRUSH's held sample */
     int32_t px[PH_ST], py[PH_ST], fb;   /* PHASR: each stage's last input and output, the fed back */
     int16_t line[IL_LEN];               /* FLANG / CHOR, at a quarter (headroom) */
@@ -818,12 +1051,12 @@ static inline int32_t ins_shape(uint32_t ty, int32_t v, uint32_t sh)
 static inline uint32_t ins_bits_sh(int32_t a) { return 15u - (uint32_t)(clamp(a, 0, 127) >> 3); }   /* BITS 1..16 */
 
 /* SOFT .. FUZZ: low cut -> DRIVE -> shape -> TONE -> LEVEL -> DC blocker; CRUSH: held sample -> bits -> LPF */
-static __attribute__((noinline)) void ins_drive(ins_t *s, const track_t *t, int32_t *b, uint32_t n, int32_t tw)
+static __attribute__((noinline)) void ins_drive(ins_t *s, int32_t *b, uint32_t n, int32_t tw)
 {
-    uint32_t i, ty = s->type, crush = ty == IT_CRUSH, sh = ins_bits_sh(t->p[P_IA]);
-    uint32_t hold = INS_HOLD[clamp(t->p[P_IB], 0, 127) >> 3];
-    int32_t a = t->p[P_IA], g = 4096 + a * a * 3;       /* DRIVE, Q12: 1x .. 12.8x, gentle at first */
-    int32_t k = ins_lpk(crush ? t->p[P_IC] : t->p[P_IB]), lvl = crush ? 4096 : LEVEL_Q12[t->p[P_IC] & 127];
+    uint32_t i, ty = s->type, crush = ty == IT_CRUSH, sh = ins_bits_sh(s->v[0]);
+    uint32_t hold = INS_HOLD[clamp(s->v[1], 0, 127) >> 3];
+    int32_t a = s->v[0], g = 4096 + a * a * 3;          /* DRIVE, Q12: 1x .. 12.8x, gentle at first */
+    int32_t k = ins_lpk(crush ? s->v[2] : s->v[1]), lvl = crush ? 4096 : LEVEL_Q12[s->v[2] & 127];
     for (i = 0; i < n; i++) {
         int32_t x = b[i], y, v;
         s->w += clamp(tw - s->w, -SL_SLOPE, SL_SLOPE);
@@ -857,10 +1090,10 @@ static __attribute__((noinline)) void ins_drive(ins_t *s, const track_t *t, int3
 }
 
 /* PHASR, FLANG, CHOR: the sweep at RATE (one LFO per track), DEPTH, FDBK */
-static __attribute__((noinline)) void ins_swept(ins_t *s, const track_t *t, int32_t *b, uint32_t n, int32_t tw)
+static __attribute__((noinline)) void ins_swept(ins_t *s, int32_t *b, uint32_t n, int32_t tw)
 {
-    uint32_t i, inc = LFO_INC[clamp(t->p[P_IA], 0, 127)] / CTL, dep = (uint32_t)clamp(t->p[P_IB], 0, 127);
-    int32_t c = clamp(t->p[P_IC], 0, 127);
+    uint32_t i, inc = LFO_INC[clamp(s->v[0], 0, 127)] / CTL, dep = (uint32_t)clamp(s->v[1], 0, 127);
+    int32_t c = clamp(s->v[2], 0, 127);
     if (s->type == IT_PHASER) {                         /* the coefficients a block at a time (at its middle) */
         uint32_t tr = pf_tri(s->ph + (n >> 1) * inc), q = 32768u + (uint32_t)(((int32_t)tr - 32768) * (int32_t)dep / 127);
         int32_t a = PH_A[q >> 11] + (((PH_A[(q >> 11) + 1u] - PH_A[q >> 11]) * (int32_t)(q & 2047u)) >> 11);
@@ -885,14 +1118,26 @@ static __attribute__((noinline)) void ins_swept(ins_t *s, const track_t *t, int3
     }
     {
         int32_t chorus = s->type == IT_CHORUS, fbk = c * (chorus ? 103 : 219);   /* 0 .. 0.4 / 0 .. 0.85, Q15 */
-        uint32_t dq = dep * 516u;                       /* DEPTH, Q16 */
+        int32_t dt = (int32_t)(dep << 12);
         for (i = 0; i < n; i++, s->ph += inc) {
             int32_t x = b[i], r0, r1, v, fr;
             uint32_t d;                                 /* the delay, Q16 samples */
-            s->w += clamp(tw - s->w, -SL_SLOPE, SL_SLOPE);
-            if (chorus) {
-                d = (uint32_t)((140 << 16) + ((osc_sine(s->ph) * (int32_t)dep * 50) >> 5));   /* 3.2 +- 2.3 ms */
+            int32_t xl = x >> 2;
+            if (s->dep != dt) {                         /* DEPTH turned under a note (0.6.6): ~12 ms, a step of it moved the */
+                int32_t e = dt - s->dep;                /* read point at once, up to 209 samples: a click per detent */
+                s->dep += (e >> 9) + (e > 0 ? (e & 511) != 0 : 0);   /* (at least 1, so it arrives) */
+            }
+            if (s->fill) {                              /* filling the line: 128 samples of ramp, still dry */
+                s->fill--;
+                fr = (int32_t)(IL_LEN - s->fill);
+                xl = fr < 128 ? (xl * fr) >> 7 : xl;
             } else {
+                s->w += clamp(tw - s->w, -SL_SLOPE, SL_SLOPE);
+            }
+            if (chorus) {
+                d = (uint32_t)((140 << 16) + ((osc_sine(s->ph) * (s->dep >> 8) * 25) >> 8));   /* 3.2 +- 2.3 ms */
+            } else {
+                uint32_t dq = ((uint32_t)s->dep * 516u) >> 12;   /* DEPTH, Q16 */
                 uint32_t tr = pf_tri(s->ph), sw = (tr * tr) >> 16;   /* longer near the short end (perform.c) */
                 d = (11u << 16) + 209u * (((sw >> 1) * dq) >> 15);  /* 0.25 .. 5 ms */
             }
@@ -900,7 +1145,7 @@ static __attribute__((noinline)) void ins_swept(ins_t *s, const track_t *t, int3
             r1 = (r0 - 1) & (int32_t)(IL_LEN - 1u);
             fr = (int32_t)((d >> 1) & 0x7FFFu);
             v = s->line[r0] + (((s->line[r1] - s->line[r0]) * fr) >> 15);
-            s->line[s->wp] = (int16_t)clamp((x >> 2) + softclip(mulq15(v, fbk)), -32767, 32767);
+            s->line[s->wp] = (int16_t)clamp(xl + softclip(mulq15(v, fbk)), -32767, 32767);
             s->wp = (uint16_t)((s->wp + 1u) & (IL_LEN - 1u));
             v <<= 1;                                    /* (v: at a quarter) */
             s->dc += ((v << 8) - s->dc) >> 9;           /* DC blocker (the line's clip on a loud lopsided wave) */
@@ -909,7 +1154,7 @@ static __attribute__((noinline)) void ins_swept(ins_t *s, const track_t *t, int3
     }
 }
 
-/* the INSERT at rest at once (mix_part: TYPE turned OFF while the part was silent, its fade never ran) */
+/* the INSERT at rest at once (mix_part: its TYPE changed while the part was silent, its fade never ran) */
 static __attribute__((noinline)) void ins_rest(track_t *t)
 {
     memset(&ins[(uint32_t)(t - trk) % NTRK], 0, sizeof(ins_t));
@@ -921,21 +1166,32 @@ static __attribute__((noinline)) void track_insert(track_t *t, int32_t *b, uint3
 {
     ins_t *s = &ins[(uint32_t)(t - trk) % NTRK];
     int32_t ty = clamp(t->p[P_ITYPE], 0, IT_N - 1), tw;
-    if (s->type != ty && !s->w)                         /* faded out: the new type from rest */
+    if (s->type != ty && !s->w) {                       /* faded out: the new type from rest */
         s->type = (uint8_t)ty;
+        s->fill = 0;
+    }
     tw = s->type == ty && ty ? ins_mixq(t->p[P_IMIX]) : 0;
-    if (!s->w) {
+    if (!s->w && !s->fill) {
         if (!tw) {
             t->ins_run = 0;
             return;                                     /* dry: bit for bit */
         }
         memset(s, 0, sizeof *s);                        /* starting: no stale line or filter */
         s->type = (uint8_t)ty;
+        if (ty >= IT_FLANGER && tr_on[(uint32_t)(t - trk) % NTRK])
+            s->fill = IL_LEN;                           /* (on a silent part the empty line is the sound: at once) */
     }
+    if (s->type == ty) {
+        s->v[0] = t->p[P_IA];
+        s->v[1] = t->p[P_IB];
+        s->v[2] = t->p[P_IC];
+    }
+    if (!s->w || !tr_on[(uint32_t)(t - trk) % NTRK])
+        s->dep = clamp(s->v[1], 0, 127) << 12;          /* not heard yet: no glide */
     if (s->type >= IT_PHASER)
-        ins_swept(s, t, b, n, tw);
+        ins_swept(s, b, n, tw);
     else
-        ins_drive(s, t, b, n, tw);
+        ins_drive(s, b, n, tw);
     t->ins_run = s->w != 0;                             /* (mix_part calls again while it fades) */
 }
 
@@ -989,14 +1245,15 @@ static inline int32_t mlx(int32_t x, mlim_t m) { return x < m.lo ? m.lo : x > m.
  * target) mix_part's loops run as before, bit for bit; only a block that ramps takes the ramped loops */
 enum { TR_LVL, TR_GL, TR_GR, TR_C, TR_D, TR_R, TR_GLD, TR_GRD, TR_N };
 static int32_t tr_q8[NTRK][TR_N];                       /* the gains at the end of the last block, Q8 */
-static uint8_t tr_on[NTRK];                             /* 0: none yet (silent, power-on): start at the targets */
 static uint8_t tramp_off;                               /* the host tests (tests/yei_ramp_test.c): 1 = a step per block, as before */
 /* the gains g (integer targets in, the block's start out, Q8) and their steps per sample d (Q8) of part k's next n
  * samples; 0: none moves (g the targets, d unset) */
 static __attribute__((noinline)) int tr_begin(uint32_t k, int32_t *g, int32_t *d, uint32_t n)
 {
     int32_t *s = tr_q8[k % NTRK];
-    uint32_t i, mv = 0;
+    uint32_t i, mv = 0, xf = trk[k % NTRK].xf_on;       /* a sound load (voice.c): the old sound fades to 0, exactly */
+    if (xf)
+        g[TR_LVL] = (g[TR_LVL] * xf_gain(&trk[k % NTRK])) >> 8;
     if (tramp_off)
         tr_on[k % NTRK] = 0;
     if (!tr_on[k % NTRK] || !n) {
@@ -1011,7 +1268,7 @@ static __attribute__((noinline)) int tr_begin(uint32_t k, int32_t *g, int32_t *d
         return 0;
     for (i = 0; i < TR_N; i++) {
         int32_t t = g[i] * 256, g0 = s[i], e = t - g0;
-        if (e > -1024 && e < 1024) {                    /* (the last stretch: the target at the block's end; the
+        if ((e > -1024 && e < 1024) || (xf && i == TR_LVL)) {   /* (the last stretch: the target at the block's end; the
                                                          * division's rest, under one unit, a step at the next) */
             d[i] = e / (int32_t)n;
             s[i] = t;
@@ -1075,11 +1332,27 @@ static __attribute__((noinline)) void mix_spread_ramp(track_t *t, const int32_t 
     t->peak = pk;
 }
 
-static __attribute__((noinline)) void mix_spread(track_t *t, int32_t *b, uint32_t n SM_DECL)
+/* b times g .. g1 (Q16) */
+static __attribute__((noinline)) void part_fade(int32_t *b, uint32_t n, uint32_t g, uint32_t g1)
+{
+    uint32_t i;
+    int32_t d = ((int32_t)g1 - (int32_t)g) / (int32_t)n;
+    for (i = 0; i < n; i++)
+        b[i] = mulq16(b[i], g += (uint32_t)d);
+}
+
+#if YEI
+#define SPR_WN 32u                                      /* blocks: ~23 ms */
+static uint8_t spr_w[NTRK], rot_w[NTRK], spr_v[NTRK];
+#endif
+static __attribute__((noinline)) void mix_spread(track_t *t, int32_t *b, uint32_t n, uint32_t g0, uint32_t g1 SM_DECL)
 {
     int32_t *d = SPREAD_BUF(t);
     uint32_t i;
     int32_t lvl = LEVEL_Q12[t->p[P_LEVEL] & 127], pan = t->p[P_PAN], s = (t->p[P_SPRD] + 1) >> 1;
+#if YEI
+    s = ((spr_v[(uint32_t)(t - trk) % NTRK] + 1) * spr_w[(uint32_t)(t - trk) % NTRK]) / (int32_t)(2u * SPR_WN);
+#endif
     int32_t pa = clamp(pan - s, -64, 63), pb = clamp(pan + s, -64, 63);
     int32_t gla = 4096 - (pa > 0 ? pa * 64 : 0), gra = 4096 + (pa < 0 ? pa * 64 : 0);
     int32_t glb = 4096 - (pb > 0 ? pb * 64 : 0), grb = 4096 + (pb < 0 ? pb * 64 : 0);
@@ -1095,6 +1368,8 @@ static __attribute__((noinline)) void mix_spread(track_t *t, int32_t *b, uint32_
     slicer_track_sd(t, b, d, n);
     if ((pf.mute >> (t - trk)) & 1u)
         perf_mute_sd((uint32_t)(t - trk), b, d, n);
+    if (g1 < 65536u)
+        part_fade(b, n, g0, g1);
     int32_t g[TR_N] = {lvl, glm, grm, c, dl, r, gld, grd}, gd[TR_N];
     if (tr_begin((uint32_t)(t - trk), g, gd, n)) {      /* a gain moving: the ramped loop (tr_begin) */
         mix_spread_ramp(t, b, d, n, g, gd SM_ARG(sm));
@@ -1131,17 +1406,66 @@ static const uint16_t ENG_VCOST[NENGINES] = {163, FELUCCA_FM4 ? 181 : 0, 162, 67
 #endif
 #if FELUCCA_JUNO
                                              550,   /* JUNO: an estimate (3.4x ANALOG on the host) */
-                                             380, 380,  /* Yei Edition: LADDER, POLYMOD: ~0.7 x JUNO per voice (tests/yei_engines_test.c) */
+                                             380, 500,  /* Yei Edition: LADDER, POLYMOD (0.6.4: 1.3 x 0.6.3's): ~0.7, 0.9 x JUNO per voice (tests/yei_engines_test.c) */
                                              420,   /* Yei Edition: DUAL (J-C80): ~0.75 x JUNO per voice (the same test) */
+                                             143,   /* Yei Edition 0.4: TONE (J-B3), as WHEEL */
 #endif
 };
 #endif
 
 #if FELUCCA_JUNO
-#include "juno_chorus.c"         /* Jr-106: the Juno-106 chorus (stereo) */
-static juno_chorus_t jch[NTRK] __attribute__((section(".pool")));
+static int32_t jch_out[NTRK][2][CTL] __attribute__((section(".pool")));   /* J-106's chorus: its block, left and right */
 static inline uint32_t juno_cho_mode(int32_t c) { return c <= 0 ? 0u : c <= 3 ? (uint32_t)c : 2u; }   /* (a send from another engine: II) */
 #endif
+
+/* Yei 0.6 (audit: the J-106's chorus stopped with its last voice: a click, and its last 5 ms at the start of the next
+ * note, seconds later): what a part's own effects still hold goes on sounding after the voices, block by block
+ * (t->tail), the last block faded to 0; then their states are cleared (part_rest). The tail: DIST 16 blocks, the
+ * INSERT 64, longer while its feedback rings (part_rings), J-106's chorus JCH_TAIL more (its longest delay is 240
+ * samples).
+ * A preset or synth change fades the voices in XF_BLOCKS (voice.c): the effects' output fades with them, so that the new
+ * sound starts from silence and nothing of the old one takes its LEVEL, its chorus or its INSERT */
+#define JCH_TAIL 10u
+#define RING_MAX (2u * FS / CTL)                        /* (2 s at most) */
+static uint16_t ring_n[NTRK];                           /* blocks the INSERT rang past its 64 */
+static uint32_t part_jch(const track_t *t)              /* J-106's chorus runs (or fades out) */
+{
+#if FELUCCA_JUNO
+    return t->engine == ENGI_JUNO ? juno_cho_mode(t->p[P_CHOR]) | juno_part[(uint32_t)(t - trk) % NTRK].ch.pm : 0u;
+#else
+    (void)t;
+    return 0;
+#endif
+}
+static uint32_t part_tail(const track_t *t, uint32_t jc)
+{
+    uint32_t n = t->p[P_ITYPE] | t->ins_run ? 64u : t->p[P_DIST] | dist_x[(uint32_t)(t - trk) % NTRK].w ? 16u : 0u;
+    return jc ? n + JCH_TAIL : n;
+}
+/* the INSERT's output b still moves (its swing in the block: about -57 dB of a voice), and not for too long */
+static __attribute__((noinline)) int part_rings(const track_t *t, const int32_t *b, uint32_t n)
+{
+    uint32_t i, k = (uint32_t)(t - trk) % NTRK;
+    int32_t lo = b[0], hi = b[0];
+    for (i = 1; i < n; i++) {
+        lo = b[i] < lo ? b[i] : lo;
+        hi = b[i] > hi ? b[i] : hi;
+    }
+    return hi - lo > 32 && ring_n[k] < RING_MAX && ++ring_n[k];
+}
+static __attribute__((noinline)) void part_rest(track_t *t)
+{
+    uint32_t k = (uint32_t)(t - trk) % NTRK;
+    t->dist_hp = t->dist_lp1 = t->dist_lp2 = 0;
+#if FELUCCA_JUNO
+    memset(juno_part[k].ch.buf, 0, sizeof juno_part[k].ch.buf);
+    memset(juno_part[k].ch.lp, 0, sizeof juno_part[k].ch.lp);
+#endif
+    if (t->ins_run)                                     /* the INSERT's sound (its share, TYPE and sweep go on with the
+                                                         * next note) */
+        memset(&ins[k].hp, 0, sizeof ins[k] - (uint32_t)((uint8_t *)&ins[k].hp - (uint8_t *)&ins[k]));
+    tr_on[k] = 0;                                       /* silent: the next note at the knobs' gains (tr_begin) */
+}
 
 /* mix_part's loop while a gain moves (the plain part: l = r = b; Jr-106's chorus: its l and r, the sends their mean):
  * g the gains at the block's start (Q8), gd their steps (tr_begin); the guards for the larger of start and target */
@@ -1187,16 +1511,45 @@ static __attribute__((noinline)) void mix_stereo_ramp(track_t *t, const int32_t 
 static void mix_part(track_t *t, uint32_t n SM_DECL)
 {
     int32_t *b = SM(b);
-    uint32_t i;
+    uint32_t i, k = (uint32_t)(t - trk) % NTRK, g0 = 65536u, g1 = 65536u;   /* g0 .. g1: this block's fade (Q16) */
+    uint32_t xf = t->xf_on ? t->xf : 0u, tl = t->tail, end = 0, jc;
+#if YEI
+    int32_t rp0, rp1;                                   /* (0.5: the rotary's pan, wheel_rot_pan) */
+#endif
 #if FELUCCA_CPU2
     uint32_t nr;
 #endif
     mod_begin(t);                                       /* the matrix's per-block values into t->p (mod.c) */
+    if (t->ins_run && !tr_on[k] && ins[k].type != t->p[P_ITYPE])
+        ins_rest(t);                                    /* another TYPE while silent: no fade-out left for the next
+                                                         * note */
     T_SPREAD(t) = t->p[P_SPRD] > 0 && (trk_vmode(t) == V_POLY || trk_vmode(t) == V_UNISON);   /* (SPREAD, mix_spread) */
-#if FELUCCA_JUNO
-    if (t->engine == ENGI_JUNO && (juno_cho_mode(t->p[P_CHOR]) | jch[(uint32_t)(t - trk) % NTRK].pm))
-        T_SPREAD(t) = 0;                                /* Jr-106: the chorus is the stereo already (and its fade out) */
+#if YEI
+    /* SPREAD comes and goes with a ramp (spr_w) whatever switched it (the knob from 0, VOICE / BASS to MONO), and
+     * the rotary's pan, which it excludes, is turned down before it and up again after it (rot_w) */
+    {
+        int want = T_SPREAD(t);
+        if (!tr_on[k]) {                                     /* nothing sounds: there at once, no ramp under the next note */
+            spr_w[k] = want ? SPR_WN : 0u;
+            rot_w[k] = want ? SPR_WN : 0u;
+        }
+        if (want ? rot_w[k] < SPR_WN : spr_w[k] == 0u && rot_w[k] > 0u)
+            rot_w[k] = (uint8_t)(want ? rot_w[k] + 1u : rot_w[k] - 1u);
+        if (!((t->engine == ENGI_WHEEL || t->engine == ENGI_TONE) && t->p[P_E7] > 0))
+            rot_w[k] = want ? SPR_WN : 0u;               /* (no rotary: nothing to turn down) */
+        if (want && rot_w[k] == SPR_WN && spr_w[k] < SPR_WN)
+            spr_w[k]++;
+        else if (!want && spr_w[k])
+            spr_w[k]--;
+        T_SPREAD(t) = spr_w[k] > 0u || (tr_on[k] && (tr_q8[k][TR_GLD] | tr_q8[k][TR_GRD]));   /* (.. and until the sides'
+                                                         * own gains, a quarter of the way a block, are at 0: QA Y65-01) */
+        if (t->p[P_SPRD] > 0)
+            spr_v[k] = (uint8_t)t->p[P_SPRD];            /* (the knob at 0: from where it was) */
+    }
 #endif
+    jc = part_jch(t);
+    if (jc)
+        T_SPREAD(t) = 0;                                /* Jr-106: the chorus is the stereo already (and its fade out) */
 #if FELUCCA_CPU2
     nr = track_render(t, b, n);
     part_cost[(uint32_t)(t - trk) % NTRK] = (uint16_t)(nr * ENG_VCOST[t->engine % NENGINES] + (nr || t->tail ? 60u : 0u));
@@ -1204,23 +1557,30 @@ static void mix_part(track_t *t, uint32_t n SM_DECL)
 #else
     if (track_render(t, b, n))
 #endif
-        t->tail = t->p[P_ITYPE] ? 64 : 16;              /* blocks of DIST / INSERT state to run out after the last
-                                                         * voice (the INSERT's: 46 ms, a flanger's feedback) */
-    else if ((!t->tail || !(t->p[P_DIST] | t->p[P_ITYPE]) || !--t->tail) && !slicer_busy(t)) {
+        tl = 0;                                         /* (sounding) */
+    else if (!tl && !slicer_busy(t)) {
         slicer_track(t, 0, n);                          /* (the SLICER's step clock runs on) */
-        if (t->ins_run && !t->p[P_ITYPE])
-            ins_rest(t);                                /* TYPE OFF while silent: no fade-out left for the next note */
         if (MOD(t).on)
             mod_end(t);
-        tr_on[(uint32_t)(t - trk) % NTRK] = 0;          /* silent: the next note at the knobs' gains (tr_begin) */
+        if (tr_on[k])
+            part_rest(t);
         return;
     }
-#if FELUCCA_JUNO
-    if (t->engine == ENGI_JUNO && !(juno_cho_mode(t->p[P_CHOR]) | jch[(uint32_t)(t - trk) % NTRK].pm))
-        jch_feed(&jch[(uint32_t)(t - trk) % NTRK], b, n);   /* chorus OFF: its line still written (Yei 0.2) */
-#endif
+    if (!tl || slicer_busy(t)) {
+        t->tail = (uint8_t)part_tail(t, jc);            /* blocks of the effects' states to run out after the last
+                                                         * voice */
+        ring_n[k] = 0;
+        end = xf == 1u;
+        if (xf && t->tail) {                            /* a change of sound: they fade with the voices */
+            g0 = 65536u * xf / XF_BLOCKS;
+            g1 = 65536u * (xf - 1u) / XF_BLOCKS;
+        }
+    } else if (!--t->tail) {                            /* the last one */
+        g1 = 0;
+        end = 1;
+    }
     if (T_SPREAD(t))
-        mix_spread(t, b, n SM_ARG(sm));
+        mix_spread(t, b, n, g0, g1 SM_ARG(sm));
     else {
         track_dist(t, b, n);
         if (t->p[P_ITYPE] | t->ins_run)
@@ -1228,24 +1588,33 @@ static void mix_part(track_t *t, uint32_t n SM_DECL)
         slicer_track(t, b, n);                          /* slicer.c: before the level, pan and sends */
         if ((pf.mute >> (t - trk)) & 1u)
             perf_mute((uint32_t)(t - trk), b, n);       /* perform.c: a black key in the FX layer */
+        if (g1 < 65536u && !jc)
+            part_fade(b, n, g0, g1);
     }
+    if (tl && t->ins_run && t->tail && t->tail <= 10u + JCH_TAIL && part_rings(t, b, n))
+        t->tail++;                                      /* (the FLANGER's feedback: until it is down) */
 #if FELUCCA_JUNO
-    if (!T_SPREAD(t) && t->engine == ENGI_JUNO &&
-        (juno_cho_mode(t->p[P_CHOR]) | jch[(uint32_t)(t - trk) % NTRK].pm)) {   /* Jr-106: the 106's chorus, stereo (and
-                                                                                    * the block it fades out: Yei 0.2) */
-        juno_chorus_t *js = &jch[(uint32_t)(t - trk) % NTRK];
+    if (t->engine == ENGI_JUNO && !jc)
+        jch_feed(&juno_part[k].ch, b, n);               /* chorus OFF: its line still written (Yei 0.2) */
+    if (jc) {                                           /* Jr-106: the 106's chorus, stereo (and the block it fades out:
+                                                         * Yei 0.2) */
+        int32_t *jl = jch_out[k][0], *jr = jch_out[k][1];
         int32_t lvl = LEVEL_Q12[t->p[P_LEVEL] & 127], pan = t->p[P_PAN];
         int32_t gl = 4096 - (pan > 0 ? pan * 64 : 0), gr = 4096 + (pan < 0 ? pan * 64 : 0);
         int32_t d = t->p[P_DLY] * 258, r = t->p[P_REV] * 258, pk = t->peak;
         int32_t xmax = 0x7FFFFFFF / ((d > r ? d : r) | 1);
         int32_t g[TR_N] = {lvl, gl, gr, 0, d, r, 0, 0}, gd[TR_N];
         mlim_t ml = mlim(lvl), mll = mlim(gl), mlr = mlim(gr);
-        juno_chorus(js, juno_cho_mode(t->p[P_CHOR]), b, js->l, js->r, n);
+        juno_chorus(&juno_part[k].ch, juno_cho_mode(t->p[P_CHOR]), (uint32_t)t->p[P_ED_FX] & 2u, b, jl, jr, n);
+        if (g1 < 65536u) {
+            part_fade(jl, n, g0, g1);
+            part_fade(jr, n, g0, g1);
+        }
         if (tr_begin((uint32_t)(t - trk), g, gd, n))   /* a gain moving: the ramped loop (tr_begin) */
-            mix_stereo_ramp(t, js->l, js->r, n, g, gd SM_ARG(sm));
+            mix_stereo_ramp(t, jl, jr, n, g, gd SM_ARG(sm));
         else
         for (i = 0; i < n; i++) {
-            int32_t xl = (mlx(js->l[i] >> 2, ml) * lvl) >> 10, xr = (mlx(js->r[i] >> 2, ml) * lvl) >> 10;
+            int32_t xl = (mlx(jl[i] >> 2, ml) * lvl) >> 10, xr = (mlx(jr[i] >> 2, ml) * lvl) >> 10;
             int32_t xs = clamp((xl + xr) >> 1, -xmax, xmax), a = xl < 0 ? -xl : xl, ar = xr < 0 ? -xr : xr;
             if (ar > a)
                 a = ar;
@@ -1260,6 +1629,38 @@ static void mix_part(track_t *t, uint32_t n SM_DECL)
         }
         if (pk > t->peak)
             t->peak = pk;
+    } else
+#endif
+#if YEI
+    if (!T_SPREAD(t) && (t->engine == ENGI_WHEEL || t->engine == ENGI_TONE) && wheel_rot_pan(t, &rp0, &rp1)) {
+        /* Yei 0.5 (JJ): J-FISA / J-B3's rotary, stereo: the mono render turned between left and right sample by sample
+         * (wheel_rot_pan), then mixed as the J-106's stereo chorus (the sends from the mid) */
+        int32_t lvl = LEVEL_Q12[t->p[P_LEVEL] & 127], pan = t->p[P_PAN], k, pm, dp;
+        int32_t gl = 4096 - (pan > 0 ? pan * 64 : 0), gr = 4096 + (pan < 0 ? pan * 64 : 0);
+        int32_t g[TR_N] = {lvl, gl, gr, t->p[P_CHOR] * 258, t->p[P_DLY] * 258, t->p[P_REV] * 258, 0, 0}, gd[TR_N];
+        static int32_t bl[CTL], br[CTL];                /* (one part at a time: no second core in the Yei) */
+        {   /* (from the last block's share of it to this one's) */
+            static uint8_t was[NTRK];
+            uint32_t q = (uint32_t)(t - trk) % NTRK;
+            rp0 = rp0 * (int32_t)(SPR_WN - was[q]) / (int32_t)SPR_WN;
+            rp1 = rp1 * (int32_t)(SPR_WN - rot_w[q]) / (int32_t)SPR_WN;
+            was[q] = rot_w[q];
+        }
+        pm = rp0 << 8;
+        dp = n ? ((rp1 - rp0) << 8) / (int32_t)n : 0;
+        for (i = 0; i < n; i++) {
+            pm += dp;
+            k = pm >> 8;
+            int32_t s = ((b[i] >> 4) * k) >> 11;        /* (>> 4 first: 8 loud notes wrapped mulq15, a step in the wave) */
+            bl[i] = b[i] + s;
+            br[i] = b[i] - s;
+        }
+        if (!tr_begin((uint32_t)(t - trk), g, gd, n))
+            for (i = 0; i < TR_N; i++) {
+                g[i] *= 256;
+                gd[i] = 0;
+            }
+        mix_stereo_ramp(t, bl, br, n, g, gd SM_ARG(sm));
     } else
 #endif
     if (!T_SPREAD(t)) {                                /* (the mix's values read after the calls: none is held over
@@ -1295,6 +1696,50 @@ static void mix_part(track_t *t, uint32_t n SM_DECL)
         perf_throw(t, b, SM(d), SM(v), n);              /* perform.c: REV / ECHO THROW (1.5.1), the sends towards full */
     if (MOD(t).on)
         mod_end(t);                                     /* the stored values back */
+    if (end) {                                          /* the tail is over, or the old sound */
+        part_rest(t);
+        t->tail = 0;
+    }
+}
+
+/* a part's block. While a sound load waits (voice.c snd_pend) it plays the old sound's parameters; one that is silent
+ * plays nothing (the old engine must not see the new one's values): the SLICER's clock only */
+static void part_block(track_t *t, uint32_t n SM_DECL)
+{
+    int old = snd_pend(t);
+    if (old && !snd_snap[(uint32_t)(t - trk) % NTRK]) {
+        slicer_track(t, 0, n);
+        t->xf = 0;
+        return;
+    }
+    if (old)
+        snd_swap(t);
+    mix_part(t, n SM_ARG(sm));
+    if (old)
+        snd_swap(t);
+    else
+        snd_keep(t);
+    t->xf -= t->xf != 0;
+}
+/* the old sound is gone (voice.c engine_block): what its effects still hold must not sound on the new one */
+static void part_fx_rest(track_t *t)
+{
+    uint32_t k = (uint32_t)(t - trk) % NTRK;
+    t->dist_hp = t->dist_lp1 = t->dist_lp2 = 0;
+    t->tail = 0;
+    if (t->ins_run)
+        ins_rest(t);
+    tr_on[k] = 0;
+#if FELUCCA_JUNO
+    if (t->engine == ENGI_JUNO) {
+        uint32_t i;
+        for (i = 0; i < JCH_LEN; i++)
+            juno_part[k].ch.buf[i] = 0;
+        for (i = 0; i < 6u; i++)
+            juno_part[k].ch.lp[i] = 0;
+        juno_part[k].ch.pm = 0;
+    }
+#endif
 }
 
 /* the HOME oscilloscope (ui_graph.c graph_scope): every other sample of the left channel. MENU > DISPLAY > SCOPE (1.2,
@@ -1377,7 +1822,7 @@ static void c1_parts(uint32_t arg)                      /* arg: the parts (bit k
         sm->l[i] = sm->r[i] = sm->c[i] = sm->d[i] = sm->v[i] = 0;
     for (i = 0; i < NPART; i++)
         if (arg >> i & 1u)
-            mix_part(&trk[i], n, sm);
+            part_block(&trk[i], n, sm);
 }
 
 /* which parts go to the second core: the split of the last block's costs that leaves the busier core the least; none
@@ -1419,7 +1864,7 @@ static void mix_block(int32_t *out, uint32_t n)
     c1_blocks += m != 0;
     for (i = 0; i < NPART; i++)
         if (!(m >> i & 1u))
-            mix_part(&trk[i], n, &mx[0]);
+            part_block(&trk[i], n, &mx[0]);
     if (m) {
         const mixsum_t *sm = &mx[1];
         if (C1_WAIT())                                  /* it stopped answering (held from now on): its parts here */
@@ -1436,13 +1881,13 @@ static void mix_block(int32_t *out, uint32_t n)
         track_lfo_end(&trk[i]);
 #else
     for (i = 0; i < NPART; i++)                         /* (one core: as 1.6) */
-        mix_part(&trk[i], n);
+        part_block(&trk[i], n);
 #endif
     if (perf)
         perf_pre(mix_l, mix_r, send_d, send_r, n);
     fx_buses(send_c, send_d, send_r, wet, n);
     if (hl.side)
-        rev_side_mix(mix_l, mix_r, n);                  /* HALL: stereo */
+        rev_side_mix(mix_l, mix_r, n);                  /* the reverb: stereo */
 #if FELUCCA_JUNO
     if (jdly_on) {                                      /* Jr-106's delay, a stereo type: its side */
         for (i = 0; i < n; i++) {
@@ -1450,6 +1895,12 @@ static void mix_block(int32_t *out, uint32_t n)
             mix_r[i] -= jdly_side[i];
         }
     }
+#ifndef YEI_CHO_MONO
+    for (i = 0; i < n; i++) {                           /* (Yei 0.3.1) the chorus bus, stereo: its side */
+        mix_l[i] += cho_side[i];
+        mix_r[i] -= cho_side[i];
+    }
+#endif
 #endif
     if (scope_mix)
         scope_take_mix(n);
